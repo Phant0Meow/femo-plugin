@@ -38,6 +38,12 @@
  * {p:"",o:"patch",v:[…]} 里（旧协议是顶层 append 帧）；③ 批补丁带过正文后
  * 长回复以裸值帧续发（旧代码批补丁后清粘性=裸帧全丢）。解析器三处已跟进；
  * 残余未知帧型由流内取证仪表（裸帧/批补丁逐条留痕）下一轮定谳。
+ *
+ * 2026-10-13 全文翻倍定谳（j2735_10/j2734_24 账本+流取证）：上游「合并消息」
+ * 会把同一块正文以批补丁与顶层 append 两种帧形各投一遍（内容逐字相同、紧邻
+ * 交替），页面按补丁语义幂等只渲染一遍，纯旁听的解析器两路都收=全文交错翻
+ * 倍——GPT 自己页面正常、引擎收到的是坏的。修法=双路去重闸（dedupGate，
+ * 见 makeParser 内注释），进话前逐字比对滑动窗。
  */
 (() => {
   if (window.__webNetGate) return; // 脚本被重复注入时静默退出
@@ -120,6 +126,32 @@
     let stickyParts0 = false;    // 上一条指针指向 parts/0（裸 v 帧沿用它）
     let sawData = false;
 
+    // ── 双路去重闸（2026-10-13 j2735_10 全文翻倍定谳）──────────────────
+    // 上游「合并消息多路写」协议（j2735_10 实帧取证）：同一条流里，同一块正文
+    // 以**两种帧形各投一遍**——批补丁内 append（/message/content/parts/0 子
+    // 操作）与顶层 append（{p:"/message/content/parts/0",o:"append"}）。两路
+    // 内容完全相同（进话帧/批补丁留痕逐字对照）、紧邻交替——页面上只渲染一遍
+    // （JSON 补丁幂等应用于同一棵文档树），纯旁听的解析器两路都收=全文交错
+    // 翻倍（账本实锤：引擎收到的就是坏的，与投影中心/hub 无关）。健康回合两
+    // 路从不并存（直方图 top=0 或 batch=0），坏回合 top≈batch（j2735_10：
+    // top×46 + batch×47；j2734_24：top×9 + batch×13）。
+    // 修法：指数滑动窗逐字比对——新块的尾窗与已收字尾对齐即判重投，吞掉不进
+    // 话（正常续写与已收字无公共前后缀，零误伤）；落位新消息重开一轮时窗口
+    // 随 content 重置。窗口 256 字 > 实测最大重投块（113 字）留 2 倍余量。
+    // 极小概率的真续写误吞（续写开头恰与尾部重复）不丢内容：那块正文已在话
+    // 里出现过，最终文本语义等价。
+    const DEDUP_WINDOW = 256;
+    let tailWin = '';
+    let dedupDropped = 0;
+    /** 返回 true = 重投吞掉；false = 新内容，进话并把窗口滑到最新尾。 */
+    function dedupGate(incoming) {
+      if (!incoming) return false;
+      const probe = incoming.slice(-DEDUP_WINDOW);
+      if (probe && tailWin.endsWith(probe)) { dedupDropped += incoming.length; return true; }
+      tailWin = (tailWin + incoming).slice(-DEDUP_WINDOW);
+      return false;
+    }
+
     // ── 取证仪表（纯记账；取证行走 gate-log 通道，≤340 字/行）────────
     const stats = { lines: 0, bytes: 0, shapes: {}, samples: {}, msgAdds: 0, logged: 0, stickyClears: 0, bareLogged: 0, batchLogged: 0 };
     let rawHead = '';
@@ -145,6 +177,7 @@
       dumped = true;
       log('流头取证', rawHead || '(空)');
       log('流尾取证', rawTail || '(空)');
+      if (dedupDropped) log('双路去重', `本流吞掉重影 ${dedupDropped} 字（批补丁与顶层 append 双投，2026-10-13 闸）`);
       const hist = Object.entries(stats.shapes).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k}×${n}`).join('；');
       log('帧型直方图', `共 ${stats.lines} 行 data / ${stats.bytes} 字节 / ${Object.keys(stats.shapes).length} 型：${hist || '(无)'}`);
       for (const [shape, sample] of Object.entries(stats.samples)) log(`样本[${shape}]`, sample);
@@ -163,6 +196,7 @@
         // 后续追加接着长，不再把开头几个字扔掉。
         const seedParts0 = inAssistantText && typeof msg?.content?.parts?.[0] === 'string' ? msg.content.parts[0] : '';
         if (inAssistantText) content = seedParts0;
+        tailWin = content.slice(-DEDUP_WINDOW); // 落位重开/换消息=窗口重置（重影只在单回合流内）
         stickyParts0 = false;
         stats.msgAdds += 1;
         if (inAssistantText && stats.msgAdds <= 10) { // 消息落位明细：parts0len 是「整包 replace 流」的指纹
@@ -189,7 +223,7 @@
           if (sub?.p === '/message/status' && sub?.o === 'replace' && typeof sub?.v === 'string'
             && sub.v.startsWith('finished_')) finished = true;
           if (inAssistantText && sub?.p === '/message/content/parts/0' && sub?.o === 'append'
-            && typeof sub?.v === 'string') { content += sub.v; batchAppended = true; }
+            && typeof sub?.v === 'string' && !dedupGate(sub.v)) { content += sub.v; batchAppended = true; }
         }
         // 新协议（2026-10-08 定谳）：正文追加住在批补丁里（旧协议是顶层 append
         // 帧）——批补丁带过正文，紧随的裸值帧就该沿用它的指针继续进话；没带
@@ -204,6 +238,7 @@
           : p === '/message/content/parts/0';
         if (onParts0) {
           if (!inAssistantText) return; // 指针在别家消息上，不进话
+          if (dedupGate(v)) return; // 双路重投（批补丁路已收过同一块）吞掉，不进话
           content += v;
           if (stats.logged < 8) { // 进话帧留痕（封顶 8 帧，健康流不刷屏；坏流里它就是「哪一帧进了话」的直接答案）
             stats.logged += 1;
@@ -249,6 +284,7 @@
       get content() { return content.trim(); },
       get finished() { return finished; },
       get sawData() { return sawData; },
+      get dedupDropped() { return dedupDropped; },
       feedLine(line) {
         const t = line.trim();
         if (!t.startsWith('data:')) return; // event: 行不管（补丁语义看载荷就够）
@@ -334,12 +370,12 @@
               close() {
                 if (buf.trim()) parser.feedLine(buf);
                 try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
-                emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
+                emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, dedupDropped: parser.dedupDropped, ts: Date.now() });
               },
             }))
             .catch(() => {
               try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
-              emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
+              emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, dedupDropped: parser.dedupDropped, ts: Date.now() });
             });
           return new Response(keep, { status: res.status, statusText: res.statusText, headers: res.headers });
         }
@@ -395,7 +431,7 @@
         xhr.addEventListener('loadend', () => {
           if (buf.trim()) parser.feedLine(buf);
           try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
-          emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
+          emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, dedupDropped: parser.dedupDropped, ts: Date.now() });
         });
       }
     } catch { /* 闸绝不干扰页面本体 */ }

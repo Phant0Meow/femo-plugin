@@ -2,7 +2,6 @@ meta:
   id = 000LuxFiat
   name = 养在数据库的小灵魂
   version = 1.0
-  owner = 001
   session = 1
 
 actors:

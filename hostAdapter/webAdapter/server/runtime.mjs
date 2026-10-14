@@ -288,10 +288,10 @@ export function createFemoRuntime({ bridge, log = () => {}, deliverFrame, surfac
   // ── 回合簿记 ────────────────────────────────────────────────────────
   const turnId = (jobId, waitKey, attempt) => `${jobId}/${waitKey}/${attempt ?? 0}`;
 
-  function dropTurn(deliveryId) {
+  function dropTurn(deliveryId, { mark = true } = {}) {
     const turn = inflight.get(deliveryId);
     if (!turn) return undefined;
-    markTurnDone(turn);
+    if (mark) markTurnDone(turn);
     clearTimeout(turn.execTimer);
     clearTimeout(turn.stallTimer);
     clearTimeout(turn.doneTimer);
@@ -617,7 +617,9 @@ export function createFemoRuntime({ bridge, log = () => {}, deliverFrame, surfac
     return enterTurnGate(deliveryId, async () => {
       let seat;
       try {
-        seat = await resolveSeat(jobId, soulId);
+        // actor（2026-10-10「mailbox 认演员」）：信上的执行者名（@ 全名）随行
+        // 进座位解析——演员定格账优先，cast 兜底在 resolveSeat 内部。
+        seat = await resolveSeat(jobId, soulId, d.actor_name || d.actor);
       } catch (e) {
         // 绑定在别家宿主：不是我们的活（信留驿站等对方自取）——静默跳过，放闸。
         const foreign = foreignHostOf(e);
@@ -683,7 +685,11 @@ export function createFemoRuntime({ bridge, log = () => {}, deliverFrame, surfac
     return enterTurnGate(deliveryId, async () => {
       let seat;
       try {
-        seat = await resolveSeat(jid, soulId);
+        // 重演同款双读（2026-10-10）：actor_name 是显示形态（@名（soul名）），
+        // 演员定格账键是 @ 全名基名——先拆括号再查，拆完原样传（@ 不去不加）。
+        const _retryActor = String(d.actor_name || actorName || '')
+          .replace(/（[^）]*）$/, '').trim();
+        seat = await resolveSeat(jid, soulId, _retryActor);
       } catch (e) {
         // 绑定在别家宿主：重演也不归本宿主办（同首发裁决）——静默跳过，不弹提醒。
         const foreign = foreignHostOf(e);
@@ -836,7 +842,12 @@ export function createFemoRuntime({ bridge, log = () => {}, deliverFrame, surfac
   function abortAll(reason) {
     seqQueue.length = 0; // 先清队：占闸回合的 dropTurn 放闸时不会再唤醒任何排队者
     for (const turn of [...inflight.values()]) {
-      dropTurn(turn.deliveryId);
+      // 中止 ≠ 交卷（2026-10-11 j2731 实案）：被按停的回合一个字节都没交，
+      // 绝不能落「已交卷」防重账——落了下一次续跑重发的同号拍会被「双来路
+      // 迟到拍」那条闸挡在门外，引擎在节点上永等（实案：停→续，重发的 _1
+      // 连吃两记 dedup，@DeepSeek 哑火）。页面随后完成的那段由交卷口按
+      // 「未知 deliveryId」丢弃，顺理成章。
+      dropTurn(turn.deliveryId, { mark: false });
       log(`turn aborted (${reason}): ${turn.actorName} wait_key=${turn.waitKey}`);
     }
     if (rt.humanWait !== undefined) {
@@ -847,11 +858,46 @@ export function createFemoRuntime({ bridge, log = () => {}, deliverFrame, surfac
     takeHumanWaitHead('any');
   }
 
+  /** 续跑代际重置（2026-10-11 j2731 实案）：引擎续跑重建 Runtime，拍子编号
+   *  计数器（内存态、不进断点档案）从 0 重计——(job, waitKey) 身份跨代作废。
+   *  不清账的话，上一代刚完成/刚被按停的 (job, ref=_1) 会把这代重发的同号
+   *  请求误判成「已在本场交卷」丢弃，引擎在 [AI发言] 上永等（实案取证：
+   *  stop→abort 落了 _1 的已交卷账，续跑重发的 _1 双来路连吃两记 dedup）。
+   *  触发点选 flow_start（引擎 run 起点事件，每次开演/续跑都发、带 job_id）：
+   *  与 ai_request 走同一条事件流 FIFO，先于本代任何派工到达，重置与判重
+   *  天然无竞态（play_start push 是另一条 HTTP 通道，排序无保障，不选它）。
+   *  只清本场防重账 + 释放在飞（释而不落账）——doneByWait（重试牌座位记忆）
+   *  不清：座位解析跨代仍然有效。 */
+  function resetJobGeneration(jobId) {
+    const jid = Number(jobId ?? 0);
+    if (!jid) return;
+    let released = 0;
+    let purged = 0;
+    for (const turn of [...inflight.values()]) {
+      if (turn.jobId === jid) {
+        dropTurn(turn.deliveryId, { mark: false });
+        released += 1;
+      }
+    }
+    const prefix = `${jid}/`;
+    for (const id of [...doneLedger.keys()]) {
+      if (String(id).startsWith(prefix)) {
+        doneLedger.delete(id);
+        purged += 1;
+      }
+    }
+    if (released || purged) {
+      log(`generation reset: job=${jid} 释放在飞 ${released} / 清防重账 ${purged}（续跑拍号从头数，跨代身份作废）`);
+    }
+  }
+
   // ── 桥事件接线（事件通道；push 通道在 service.mjs 的收件口路由里）──────
   bridge.onEvent = (eventType, d) => {
     const data = d ?? {};
     rt.lastEventAt = Date.now();
     try {
+      // 续跑代际重置：flow_start 先于本代任何 ai_request 到达（同一 FIFO）。
+      if (eventType === 'flow_start') resetJobGeneration(Number(data.job_id ?? 0));
       if (eventType === 'ai_request') {
         if (String(data.source ?? '') === 'main') {
           // 主Agent回合双来路去重：push 先到已登记 → 事件现场跳过。

@@ -25,10 +25,14 @@ export function composerAllowedFor(view, waiting) {
   return Array.isArray(waiting.views) && waiting.views.indexOf(v) >= 0;
 }
 
-/** 输入席的执行者显示名：等待态 actor 优先，回退 scope 首位，再回退『人类席』。 */
+/** 输入席的执行者显示名：等待态 actor 优先，回退 scope 首位，再回退『人类席』。
+ *  刀H（2026-10-11）：席位带 actor_display（@人类1（显示名），hub 按绑定 user
+ *  的 user_name 组装）时优先显它——actor 本身保持裸名（身份键），显示名只在
+ *  这个展示字段里。 */
 export function seatWho(waiting) {
   const w = waiting || {};
-  return (typeof w.actor === 'string' && w.actor) ||
+  return (typeof w.actor_display === 'string' && w.actor_display) ||
+    (typeof w.actor === 'string' && w.actor) ||
     (Array.isArray(w.scope) && typeof w.scope[0] === 'string' && w.scope[0]) ||
     '人类席';
 }

@@ -16,6 +16,19 @@
      ═══════════════════════════════════════════════════════════════════ -->
 <link rel="stylesheet" href="/pc/theme.css">
 <link rel="stylesheet" href="/pc/app.css">
+<!-- 模块预加载（2026-10-12 手机慢链路）：ES module 是瀑布式发现——先下
+     main 才知道下一层依赖，高延迟链路（手机过 tailscale 中继）每层都吃
+     一个来回。这里把 main.mjs 的全部静态依赖平铺，浏览器开屏即并行拉取，
+     瀑布压成一层。与 main.mjs 的 import 清单同账，加新模块记得两边同步。 -->
+<link rel="modulepreload" href="/pc/state.mjs">
+<link rel="modulepreload" href="/pc/util.mjs">
+<link rel="modulepreload" href="/pc/render.mjs">
+<link rel="modulepreload" href="/pc/identity.mjs">
+<link rel="modulepreload" href="/pc/debug-panel.mjs">
+<link rel="modulepreload" href="/pc/composer.mjs">
+<link rel="modulepreload" href="/pc/sessions.mjs">
+<link rel="modulepreload" href="/pc/panels.mjs">
+<link rel="modulepreload" href="/host/hub-render-core.mjs">
 </head>
 <body>
 <div class="wrap">
@@ -38,6 +51,18 @@
     <button type="button" class="topbtn iconbtn" id="pageReload" data-act="reload" data-tip="刷新页面" aria-label="刷新页面">
       <span class="tb-ico"><svg viewBox="0 0 512 512" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M105.1 202.6c7.7-21.8 20.2-42.3 37.8-59.8c62.5-62.5 163.8-62.5 226.3 0L386.3 160 352 160c-17.7 0-32 14.3-32 32s14.3 32 32 32l111.5 0c0 0 0 0 0 0l.4 0c17.7 0 32-14.3 32-32l0-112c0-17.7-14.3-32-32-32s-32 14.3-32 32l0 35.2L414.4 97.6c-87.5-87.5-229.3-87.5-316.8 0C73.2 122 55.6 150.7 44.8 181.4c-5.9 16.7 2.9 34.9 19.5 40.8s34.9-2.9 40.8-19.5zM39 289.3c-5 1.5-9.8 4.2-13.7 8.2c-4 4-6.7 8.8-8.1 14c-.3 1.2-.6 2.5-.8 3.8c-.3 1.7-.4 3.4-.4 5.1L16 432c0 17.7 14.3 32 32 32s32-14.3 32-32l0-35.1 17.6 17.5c0 0 0 0 0 0c87.5 87.4 229.3 87.4 316.7 0c24.4-24.4 42.1-53.1 52.9-83.8c5.9-16.7-2.9-34.9-19.5-40.8s-34.9 2.9-40.8 19.5c-7.7 21.8-20.2 42.3-37.8 59.8c-62.5 62.5-163.8 62.5-226.3 0l-.1-.1L125.6 352l34.4 0c17.7 0 32-14.3 32-32s-14.3-32-32-32L48.4 288c-1.6 0-3.2 .1-4.8 .3s-3.1 .5-4.6 1z"/></svg></span>
     </button>
+
+    <button type="button" class="topbtn iconbtn" id="identityBtn" data-act="identity" data-tip="设置本机身份" aria-label="设置本机身份">
+      <span class="tb-ico"><svg viewBox="0 0 448 512" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M224 256A128 128 0 1 0 224 0a128 128 0 1 0 0 256zm-45.7 48C79.8 304 0 383.8 0 482.3C0 498.7 13.3 512 29.7 512H418.3c16.4 0 29.7-13.3 29.7-29.7C448 383.8 368.2 304 269.7 304H178.3z"/></svg></span>
+    </button>
+    <!-- 认领角色钮（2026-10-11 双user 刀I，用户拍板）：把剧本里的人类角色认领给
+         本机登录 user——「这个按钮可以把未绑定的角色认领给当前 user id」。只在
+         当前剧本有人类 actor 时现身（hidden 起步；main.refreshActorBtn 按类全场
+         刷，顶/底镜像两实例同吃）；当前身份看身份钮（人像图标）与它的提示。
+         图标=剧场面具（与 util.mjs 图标库 masks 同一份 FA 6.5.2 官方路径）。 -->
+    <button type="button" class="topbtn iconbtn actorbtn" data-act="claim" data-tip="认领角色" aria-label="认领角色" hidden>
+      <span class="tb-ico"><svg viewBox="0 0 640 512" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M74.6 373.2c41.7 36.1 108 82.5 166.1 73.7c6.1-.9 12.1-2.5 18-4.5c-9.2-12.3-17.3-24.4-24.2-35.4c-21.9-35-28.8-75.2-25.9-113.6c-20.6 4.1-39.2 13-54.7 25.4c-6.5 5.2-16.3 1.3-14.8-7c6.4-33.5 33-60.9 68.2-66.3c2.6-.4 5.3-.7 7.9-.8l19.4-131.3c2-13.8 8-32.7 25-45.9C278.2 53.2 310.5 37 363.2 32.2c-.8-.7-1.6-1.4-2.4-2.1C340.6 14.5 288.4-11.5 175.7 5.6S20.5 63 5.7 83.9C0 91.9-.8 102 .6 111.8L24.8 276.1c5.5 37.3 21.5 72.6 49.8 97.2zm87.7-219.6c4.4-3.1 10.8-2 11.8 3.3c.1 .5 .2 1.1 .3 1.6c3.2 21.8-11.6 42-33.1 45.3s-41.5-11.8-44.7-33.5c-.1-.5-.1-1.1-.2-1.6c-.6-5.4 5.2-8.4 10.3-6.7c9 3 18.8 3.9 28.7 2.4s19.1-5.3 26.8-10.8zM261.6 390c29.4 46.9 79.5 110.9 137.6 119.7s124.5-37.5 166.1-73.7c28.3-24.5 44.3-59.8 49.8-97.2l24.2-164.3c1.4-9.8 .6-19.9-5.1-27.9c-14.8-20.9-57.3-61.2-170-78.3S299.4 77.2 279.2 92.8c-7.8 6-11.5 15.4-12.9 25.2L242.1 282.3c-5.5 37.3-.4 75.8 19.6 107.7zM404.5 235.3c-7.7-5.5-16.8-9.3-26.8-10.8s-19.8-.6-28.7 2.4c-5.1 1.7-10.9-1.3-10.3-6.7c.1-.5 .1-1.1 .2-1.6c3.2-21.8 23.2-36.8 44.7-33.5s36.3 23.5 33.1 45.3c-.1 .5-.2 1.1-.3 1.6c-1 5.3-7.4 6.4-11.8 3.3zm136.2 15.5c-1 5.3-7.4 6.4-11.8 3.3c-7.7-5.5-16.8-9.3-26.8-10.8s-19.8-.6-28.7 2.4c-5.1 1.7-10.9-1.3-10.3-6.7c.1-.5 .1-1.1 .2-1.6c3.2-21.8 23.2-36.8 44.7-33.5s36.3 23.5 33.1 45.3c-.1 .5-.2 1.1-.3 1.6zM530 350.2c-19.6 44.7-66.8 72.5-116.8 64.9s-87.1-48.2-93-96.7c-1-8.3 8.9-12.1 15.2-6.7c23.9 20.8 53.6 35.3 87 40.3s66.1 .1 94.9-12.8c7.6-3.4 16 3.2 12.6 10.9z"/></svg></span>
+    </button>
     <span style="flex:1"></span>
     <div class="dbg-wrap" id="dbgWrap">
       <button type="button" class="topbtn iconbtn" id="dbgBtn" data-act="dbg" aria-pressed="false" data-tip="print log" aria-label="print log">
@@ -56,7 +81,7 @@
   <div class="kicker">FEMO Projection Center</div>
   <h1>FEMO投影中心</h1>
   <div class="console">
-    <span class="conn" id="conn"><span class="dot"></span><span id="connText">连接中… ws://127.0.0.1:8765</span></span>
+    <span class="conn" id="conn"><span class="dot"></span><span id="connText">加载中…</span></span>
     <span class="ctl"><span>Job</span><span class="dd" id="jobDD"><button type="button" class="dd-btn" id="jobDDBtn"><span class="dd-label">最新</span></button><div class="dd-menu" id="jobDDMenu" hidden></div></span></span>
     <span class="ctl"><span>视角</span><span class="dd" id="viewDD"><button type="button" class="dd-btn" id="viewDDBtn"><span class="dd-label">上帝视角</span></button><div class="dd-menu" id="viewDDMenu" hidden></div></span></span>
     <span class="meta2" id="jobMeta"></span>
@@ -91,6 +116,34 @@
      回底在右下（bottom:18px）、回顶在右上（top:18px），各自的尽头自动隐藏。 -->
 <button class="jump-top" id="jumpTop" type="button" title="滚到顶部" hidden></button>
 <button class="jump-btm" id="jumpBtm" type="button" title="滚到底部" hidden></button>
+<!-- 登录门（2026-10-11 双user 刀E）：多 user 共用本页，身份各设备自持
+     （localStorage）；没身份就拦住整页，至少输入一个 User ID。逻辑在
+     identity.mjs（boot 前置），样式在 app.css。 -->
+<div class="login-gate" id="loginGate" hidden>
+  <div class="login-card">
+    <div class="login-title">你是谁？</div>
+    <div class="login-hint">投影中心多 user 共用——各设备可以各是不同的人。输入你的 User ID 进入；人类角色的认领与发言都记在你名下。</div>
+  <input id="loginId" placeholder="User ID（例如 u001，或你的名字）" spellcheck="false" autocomplete="off">
+  <input id="loginName" placeholder="显示名（可选）" spellcheck="false" autocomplete="off">
+  <button id="loginBtn" type="button">进入</button>
+  </div>
+</div>
+<!-- 身份设置框（2026-10-11 刀F 配套）：顶/底栏「设置本机身份」钮弹出——改这台
+     设备缓存的 User ID 与显示名，保存即重登记（设备号不变，换 user 以最后一次
+     为准）。复用登录门的遮罩+卡片皮肤（login-gate[hidden] 已能真隐藏）；逻辑
+     在 identity.mjs，顶/底两颗钮经 main.mjs 委托按 data-act 分发到这里。 -->
+<div class="login-gate" id="identityDlg" hidden>
+  <div class="login-card">
+    <div class="login-title">本机身份</div>
+    <div class="login-hint" id="identityDlgHint"></div>
+    <input id="identityDlgId" placeholder="User ID（必填）" spellcheck="false" autocomplete="off">
+    <input id="identityDlgName" placeholder="显示名（可选）" spellcheck="false" autocomplete="off">
+    <div class="dlg-row">
+      <button id="identityDlgCancel" type="button">取消</button>
+      <button id="identityDlgSave" type="button">保存</button>
+    </div>
+  </div>
+</div>
 <script type="module" src="/pc/main.mjs"></script>
 </body>
 </html>

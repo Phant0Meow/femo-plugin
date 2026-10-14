@@ -3892,6 +3892,10 @@ function parseMetaBlock(cls, rep = null) {
         meta.version = v;
         break;
       case "owner":
+        rep.fail(
+          `meta.owner \u5DF2\u9000\u5F79\uFF1Auser \u662F\u8FD0\u884C\u65F6\u767B\u8BB0\u7684\u4E8B\u5B9E\uFF08\u6295\u5F71\u4E2D\u5FC3\u767B\u5F55\u540E\u8BA4\u9886/\u7ED1\u5B9A\uFF09\uFF0C\u5267\u672C\u91CC\u4E0D\u518D\u5199 user`,
+          { line: cl && cl.lineNum != null ? cl.lineNum + 1 : null, lineText: cl && cl.raw || `owner = ${v}`, where: "meta:" }
+        );
         meta.owner = String(v).replace(/^\[|\]$/g, "");
         break;
       case "database":
@@ -4068,6 +4072,12 @@ function parseActorsBlock(cls, rep = null) {
       } else if (part.startsWith("source:")) {
         const val = part.slice(7).trim();
         if (!val) rep.fail(`source \u5B57\u6BB5\u7F3A\u5C11\u503C\uFF0C\u4F8B\u5982 source:01A`, { line: cl.lineNum + 1, lineText: cl.raw || cl.text, where: "actors:" });
+        if (type === "human") {
+          rep.fail(
+            `human \u7684 source \u5DF2\u9000\u5F79\uFF1Auser \u662F\u8FD0\u884C\u65F6\u767B\u8BB0\u7684\u4E8B\u5B9E\uFF08\u6295\u5F71\u4E2D\u5FC3\u767B\u5F55\u540E\u8BA4\u9886/\u7ED1\u5B9A\uFF09\uFF0C\u5267\u672C\u91CC\u4E0D\u518D\u5199 user\uFF1B\u300C\u65E0\u7BA1\u7406\u5458\u89C6\u89D2\u300D\u76F4\u63A5\u7528 Actor \u89C6\u89D2\uFF0C\u770B\u5168\u573A\u5207\u4E0A\u5E1D\u89C6\u89D2`,
+            { line: cl.lineNum + 1, lineText: cl.raw || cl.text, where: `actor ${name}` }
+          );
+        }
         source = val;
       } else if (part.startsWith("thinking")) {
         const thStr = part.replace(/^thinking\s*[:=]\s*/, "").trim().toLowerCase();
@@ -13214,9 +13224,17 @@ function createEngineClient({ base = "", relay = "", fetchImpl = fetch, eventSou
     async pause(jobId) {
       return cmd("job_pause", { job_id: Number(jobId) });
     },
-    /** 续跑：档案里的剧本原文快照由调用方给（三步走的第三步）。 */
+    /** 续跑：档案里的剧本原文快照由调用方给（三步走的第三步）。
+     *  host_ai_backend 恒 true（2026-10-12 实案定罪）：缺了它引擎按直连模式
+     *  构造 Runner，首个 AI 节点没 API key 当场炸挂起（flow_paused node_pause
+     *  「直连模式未检测到任何 API Key」）——画布续的是宿主开的场，AI 派工
+     *  归各家宿主席，与投影中心/dsh 续跑同款语义。 */
     async resume(jobId, femoText) {
-      return cmd("job_resume", { job_id: Number(jobId), femo: String(femoText ?? "") });
+      return cmd("job_resume", {
+        job_id: Number(jobId),
+        femo: String(femoText ?? ""),
+        host_ai_backend: true
+      });
     },
     /** 人类席交卷：信封词汇唯一出处=公共层 speech-core——人类席 {chat_text, variables?}。 */
     async humanInput(jobId, waitKey, text, variables) {

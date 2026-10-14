@@ -180,6 +180,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -231,6 +232,7 @@ PC_FILES = {
     '/pc/composer.mjs': 'composer.mjs',
     '/pc/sessions.mjs': 'sessions.mjs',
     '/pc/panels.mjs': 'panels.mjs',
+    '/pc/identity.mjs': 'identity.mjs',
     '/pc/debug-panel.mjs': 'debug-panel.mjs',
     '/pc/theme.css': 'theme.css',
     '/pc/app.css': 'app.css',
@@ -300,7 +302,7 @@ def _row_bytes(r) -> int:
     return len(json.dumps(r, ensure_ascii=False).encode('utf-8'))
 
 
-def _window_rows(rows, win):
+def _window_rows(rows, win, pos=False):
     """快照窗口化（2026-10-08，手机 Tailscale 链路传 12MB 快照要几十秒的根治）：
     只保留开头 win 字节 + 结尾 win 字节的行，中间整段省略——elided 元数据把
     中间还剩多少行、多少字节带回给页面画省略号。行是消息的完整单位：预算压线
@@ -308,7 +310,20 @@ def _window_rows(rows, win):
     1MB），但不再加新行。总字节 <= 2*win，或首尾区间相接/重叠 → 原样全量
     不省略（「文本本来就少就从头显示到尾」）。返回 (rows', elided|None)，
     elided={'head_end','tail_start','rows','bytes'}（中间首尾行号+行数+字节，
-    页面展开按钮按这个对账）。纯函数，不动输入。"""
+    页面展开按钮按这个对账）。纯函数，不动输入。
+    pos=True（2026-10-12 整场回放窗口化）：边界改回**列表位置**（head 末行
+    下标 / tail 首行下标）——整场视图是多本 job 账的拼接，行号跨块撞号
+    （两块各自从 1 起数），按行号对不了账；展开读取（chronica_range）按
+    同尺的位置切。单场快照的默认路径照旧行号（零回归）。
+    巨行不吞（2026-10-12 第二刀，用户报「切到 300 多条的场还要两三秒」）：
+    单行字节**超过预算**就不被头/尾 walks 拉进窗口——留在省略段里，展开时
+    （range）再整条取。否则真实台账里几条巨型回合段（单个 AI 回合的工具回显
+    几百 KB，实测 2731 场 4 条 section 占 2.1MB）两头一碰就整条吞下，任何
+    预算都失效（256KB 与 1MB 送出一字不差的 2.7MB）。两条例外：**最末行永远
+    显示**（最新的进度，巨也得显）；**首行永远收**（保证头段有锚行——头段
+    本来就在视口外，退一步也是为了 head_end 有行可指）。与「消息不要截断」
+    不冲突：那条禁的是预算线上把行切半；这里是整行推迟进省略段，展开读取
+    照旧跨线整行带走。"""
     if not win or not isinstance(rows, list) or len(rows) < 3:
         return rows, None
     sizes = [_row_bytes(r) for r in rows]
@@ -316,17 +331,36 @@ def _window_rows(rows, win):
         return rows, None
     acc, i = 0, 0
     while i < len(rows) and acc < win:
+        if i and sizes[i] > win:        # 巨行不吞；首行无条件收（头段锚行）
+            break
         acc += sizes[i]
         i += 1
     acc2, j = 0, len(rows) - 1
     while j >= 0 and acc2 < win:
+        if j < len(rows) - 1 and sizes[j] > win:   # 巨行不吞；最末行永远显示
+            break
         acc2 += sizes[j]
         j -= 1
     if i > j:              # 首尾相接或重叠：全量，不省略
         return rows, None
     head, tail = rows[:i], rows[j + 1:]
+    if pos:
+        return head + tail, {'head_end': i - 1, 'tail_start': j + 1,
+                             'rows': j - i + 1, 'bytes': sum(sizes[i:j + 1])}
     return head + tail, {'head_end': head[-1]['n'], 'tail_start': tail[0]['n'],
                          'rows': j - i + 1, 'bytes': sum(sizes[i:j + 1])}
+
+
+def _query_win(q):
+    """REST ?win= 字节预算解析（2026-10-12 整场回放窗口化）：缺省/非法=None=
+    全量（老消费方零回归）；下限 64KB 与 WS 连接同尺（防 0/负数把窗口化关掉）。"""
+    raw = (q.get('win') or [''])[0]
+    if not raw:
+        return None
+    try:
+        return max(64 * 1024, int(raw))
+    except ValueError:
+        return None
 
 
 def _draft_kind(k) -> str:
@@ -933,7 +967,7 @@ class _Sub:
     的具体 (host, sid)（绑定换绑后由 _push_snapshot 重解析跟随）；sess 非空的
     订阅者由 _broadcast_sess 按会话维度投递。"""
     __slots__ = ('job_id', 'view', 'q', 'ws', 'god_host', 'sess', '_via_god',
-                 'echo_view', 'win')
+                 'echo_view', 'win', 'user')
 
     def __init__(self, job_id, view, ws=None, maxsize=None):
         self.job_id = int(job_id) if job_id is not None else None  # None=跟随最新场
@@ -946,6 +980,10 @@ class _Sub:
         self.echo_view = None  # 本订阅当前视角的规范 id（_resolve_god_sub 回填）
         self.win = None        # 快照窗口化单侧预算字节数（连接 ?win= 带入；None=不窗口化，
                                # 旧客户端/dsh 投影窗零回归）
+        self.user = ''         # 本连接的登录 user（刀G user 透镜）：?u= 随线自带
+                               # 首签（快照在握手即推，帧赶不上首屏——必须连接自带），
+                               # user-login 帧改签（身份设置框保存）。空=无身份连接
+                               # （dsh 投影窗/旧客户端），透镜豁免全可见。
 
 
 class ProjectionHub:
@@ -959,6 +997,9 @@ class ProjectionHub:
         self._live = {}    # (job_id, key) -> block dict
         self._subs = set()
         self._cast = {}     # job_id → 花名册（flow_start 的剧本 actors）
+        self._humans = {}   # job_id → 人类演员 @名清单（2026-10-11 刀I）：flow_start
+                            # 随花名册捎带的剧本 human 子集——投影页「认领角色」下拉
+                            # 的数据源。与花名册同文件同加载（set_cast/_cast_of）。
         self._display = {}  # job_id → {基名: 带括号显示名}（ai_request 登记）
         self._souls = {}    # job_id → {基名: soul id}（ai_request 登记，2026-10-06：views 宿主标签经它换算本场选角账）
         self._owners = {}   # job_id → {host: {sid,...}} 本场信任来源（戏外行过滤；
@@ -1010,6 +1051,15 @@ class ProjectionHub:
         # 寄人类信的 target_host 用它——与本桥 drain_outgoing 的过滤词同源。
         # 空=回退旧行为（拿等待记录的 host 字段即投影自称；单实例两词本同值）。
         self._mailbox_host = ''
+        # user 账读写口（2026-10-11 双user 刀H，依赖倒置同上组）：桥注入
+        # femo_api 的门面件——_user_writer=认领本机身份落账（users 表建/改
+        # 条目），_user_name_of=user 显示名查询（人类席/段行括号名用）。
+        # None=没注入（干跑替身/测试 hub），写跳过、括号名不加。
+        self._user_writer = None
+        self._user_name_of = None
+        # 人类显示名表缓存（刀H）：job → (ts, {裸actor: 显示名形态})——_compose
+        # 读时叠加用，见 _display_map（TTL 5s + 两处写点显式失效）。
+        self._display_cache = {}
         # ── 场次清单缓存（2026-10-08 用户拍板：「清单是稳定的，旧数据几乎不变，
         # 新数据会添加，只有在跑的需要实时更新——既然每次要用，直接存起来」）──
         # jobs() 不再每拍全城点名几百个目录（旧法攥着全局锁逐行重读有变动的
@@ -1821,11 +1871,20 @@ class ProjectionHub:
         在线为准」）：把不在线宿主（门铃簿无活心跳）的提名整格排除——某个
         soul 更新的提名在不在线宿主上时按没提过算，只在在线宿主里挑最新。
         在线判据=门铃簿活心跳，报到即算、无论有无门牌；钩子未注入（单跑
-        hub/测试）=判据缺失，原样放行（退化为全账）。"""
+        hub/测试）=判据缺失，原样放行（退化为全账）。
+        human 型条目豁免（2026-10-11 双user 刀B）：人类绑定锚在 user 不在
+        宿主——投影中心不是门铃客户端，按宿主在线过滤会把人类提名全滤没。
+        逐条判：宿主在线或条目 type=human 都保留。"""
         if scope != 'online' or self._doorbell_live_hosts is None:
             return prefs
         live = set(self._doorbell_live_hosts() or [])
-        return {h: v for h, v in prefs.items() if h in live}
+        out = {}
+        for h, slots in prefs.items():
+            kept = {sid: e for sid, e in (slots or {}).items()
+                    if h in live or (isinstance(e, dict) and e.get('type') == 'human')}
+            if kept:
+                out[h] = kept
+        return out
 
     def cast_preferences_view(self, scope: str = 'all') -> dict:
         """{bindings: {soul: {sid, host}}, hosts: 分格}——网页标注与宿主
@@ -1903,6 +1962,269 @@ class ProjectionHub:
             if self.cast_entry_put(job_id, soul, sid, h).get('ok'):
                 count += 1
         return {'ok': True, 'count': count}
+
+    # ── 演员账定格（2026-10-10 用户拍板「演出中演员不许改绑，job 开了就不许改绑，
+#    改绑下一次 job 再生效」）────────────────────────────────────────
+    # 与 cast_job_snapshot 完全同构：开演那一刻把演员偏好账选举誊写进
+    # cast/actor-<jobId>.json，演出中产信改寄只认这份定格账——偏好账演出中
+    # 怎么改都不影响在跑的戏。在线口径、只补空位不覆写（续跑重入不换人）
+    # 同款照抄。type='human' 的绑定 sid 存的是「人」的占位（user_id 框架并行
+    # 会话在搞），产信改寄只用 ai 格（human 格等到人类席登记制落地后接）。
+
+    def _actor_job_path(self, job_id) -> str:
+        return os.path.join(self.dir_path, 'cast', f'actor-{int(job_id)}.json')
+
+    def actor_job_view(self, job_id) -> dict:
+        """读一个 Job 的演员定格账；无档按空账返回（渐进账同 cast_job）。"""
+        try:
+            with open(self._actor_job_path(job_id), encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('cast'), dict):
+                return {'ok': True, 'jobId': int(job_id), 'cast': data['cast']}
+        except (OSError, ValueError):
+            pass
+        return {'ok': True, 'jobId': int(job_id), 'cast': {}}
+
+    def actor_job_entry_put(self, job_id, actor, sid, host: str = '',
+                            entry_type: str = '', user_id: str = '') -> dict:
+        """演员定格账登记一条（幂等覆盖）。actor 恒 @ 全名照抄（@ 纪律）。
+        entry_type/user_id（2026-10-11 双user 刀B）：human 型条目带 user_id
+        （actor↔user 绑定随定格誊写，引擎开演收养成 user 登记账）；ai 型与
+        旧形态不带（只 {sid, host}）。"""
+        actor, sid = str(actor or '').strip(), str(sid or '').strip()
+        if not actor or not sid:
+            return {'ok': False, 'error': 'actor and sid required'}
+        path = self._actor_job_path(job_id)
+        with self._lock:
+            cast = {}
+            try:
+                with open(path, encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get('cast'), dict):
+                    cast = data['cast']
+            except (OSError, ValueError):
+                pass
+            entry = {'sid': sid, 'host': str(host or '')}
+            if str(entry_type or '').strip() == 'human':
+                entry['type'] = 'human'
+                entry['user_id'] = str(user_id or '')
+            cast[actor] = entry
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump({'jobId': int(job_id), 'cast': cast}, f,
+                              ensure_ascii=False)
+                os.replace(tmp, path)
+            except OSError as exc:
+                return {'ok': False, 'error': str(exc)}
+            # 认领/定格改动 → 人类显示名表失效（刀H：_compose 读时叠加的单源）
+            try:
+                self._display_cache.pop(int(job_id), None)
+            except (TypeError, ValueError):
+                pass
+        return {'ok': True}
+
+    def actor_job_snapshot(self, job_id) -> dict:
+        """开演定格：演员偏好账选举誊写进 cast/actor-<jobId>.json（桥在
+        flow_start 现场调一次，与 cast_job_snapshot 同拍）。在线口径、只补空位
+        不覆写同款（演出中实际登记的原样保留，续跑重入不换人）。演出中改绑
+        偏好账不影响已定格的戏——下次 job 才生效（用户拍板）。"""
+        with self._lock:
+            prefs, _seq = self._load_actor_prefs()
+            prefs = self._cast_prefs_scoped(prefs, 'online')
+        elected = {}
+        for h, entries in prefs.items():
+            for sid, entry in entries.items():
+                actor = entry.get('actor') if isinstance(entry, dict) else None
+                if not actor:
+                    continue
+                n = int(entry.get('seq') or 0) if isinstance(entry, dict) else 0
+                if actor not in elected or n > elected[actor][2]:
+                    elected[actor] = (sid, h, n, entry if isinstance(entry, dict) else {})
+        existing = self.actor_job_view(job_id).get('cast') or {}
+        count = 0
+        for actor, (sid, h, _n, entry) in elected.items():
+            if actor in existing:
+                continue
+            # human 型条目把 user_id 一起誊进定格账（2026-10-11 双user 刀B）：
+            # 引擎开演收养成本场 user 登记账，续跑同账收养不换人。
+            if self.actor_job_entry_put(job_id, actor, sid, h,
+                                        entry_type=str(entry.get('type') or ''),
+                                        user_id=str(entry.get('user_id') or '')).get('ok'):
+                count += 1
+        return {'ok': True, 'count': count}
+
+    # ── 演员绑定账（actor ↔ 会话/人类绑定，2026-10-10）────────────────────
+    # 与 cast 选角账平行的第二本账：cast 键=soul（绑定「用哪个灵魂设定演」），
+    # 这本键=actor @全名（绑定「戏里这个角色由谁来演」）。用户拍板：@ 是演员名
+    # 的一部分（语法文档铁律「任何地方不得去掉」），账键恒带 @ 全名照抄。
+    # type 格：'ai'=绑定指向某宿主某会话（host+sid）；'human'=绑定指向人
+    # （user_id 格，多 user 预备——user id 的存储逻辑并行会话在搞，先留空串
+    # 占位，账本形状先立住）；无 type 的条目=「只提名未定性」的预备格（@actor
+    # 只带名字、开演前再定性为 ai/human 的基础设施，此刻无人写入）。
+    # 提名制与 cast 同款（一席一格、提名即顶替、幂等退票）——先抄用熟纪律，
+    # 占用裁决等第二个消费方出现再说。
+
+    def _actor_prefs_path(self) -> str:
+        return os.path.join(self.dir_path, 'actor-preferences.json')
+
+    def _load_actor_prefs(self):
+        """读 actor-preferences.json：{"seq": N, "hosts": {host: {sid: entry}}}，
+        entry={'actor', 'seq', 'type'?}（human 另带 'user_id'）。返回 (hosts, seq)。
+        每次现读盘——文件是唯一正身（同 cast-preferences 的裁决，hub 实例并存
+        时不吃陈旧内存账）。坏件/缺件=空账。"""
+        hosts, seq = {}, 0
+        try:
+            with open(self._actor_prefs_path(), encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get('hosts'), dict):
+                    hosts = data['hosts']
+                seq = int(data.get('seq') or 0)
+        except (OSError, ValueError):
+            pass
+        return {h: (v if isinstance(v, dict) else {}) for h, v in hosts.items()}, seq
+
+    def _persist_actor_prefs(self, prefs: dict, seq: int) -> None:
+        """actor-preferences.json 原子落盘（tmp+replace，同 cast-preferences）。"""
+        try:
+            tmp = self._actor_prefs_path() + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'seq': int(seq), 'hosts': prefs or {}}, f, ensure_ascii=False)
+            os.replace(tmp, self._actor_prefs_path())
+        except OSError:
+            pass
+
+    def actor_preference_set(self, host: str, sid: str, actor, entry_type: str = '',
+                             user_id='') -> dict:
+        """提名/退票（actor=None 退票=按席删格，同 cast 口径）。actor 恒带 @ 全名
+        照抄（调用方保证；这里只拦空提名）。entry_type：'ai'=绑会话（host+sid 是
+        正身）、'human'=绑人（user_id 记人，待补充 user id 存储逻辑——先留空占位）、
+        ''=只提名未定性。一席一格：同会话提新演员直接顶替。返回 {ok} 或 {ok:False, error}。"""
+        host, sid = str(host or '').strip(), str(sid or '').strip()
+        actor = str(actor or '').strip()
+        entry_type = str(entry_type or '').strip()
+        if entry_type and entry_type not in ('ai', 'human'):
+            return {'ok': False, 'error': f'type 只认 ai/human，收到 "{entry_type}"'}
+        if not host or not sid:
+            return {'ok': False, 'error': 'host and sid required'}
+        with self._lock:
+            prefs, seq = self._load_actor_prefs()
+            if not actor:
+                (prefs.get(host) or {}).pop(sid, None)
+                self._persist_actor_prefs(prefs, seq)
+                return {'ok': True}
+            if entry_type == 'human':
+                entry = {'actor': actor, 'seq': seq + 1, 'type': 'human',
+                         'user_id': str(user_id or '')}
+            else:
+                entry = {'actor': actor, 'seq': seq + 1}
+                if entry_type == 'ai':
+                    entry['type'] = 'ai'
+            prefs.setdefault(host, {})[sid] = entry
+            self._persist_actor_prefs(prefs, seq + 1)
+        return {'ok': True}
+
+    def actor_preferences_view(self) -> dict:
+        """{bindings: {actor: {sid, host, type?, user_id?}}}——每个演员的当选
+        提名（seq 最大者=最后一次指派算数，同 cast 选举口径）。"""
+        with self._lock:
+            prefs, _seq = self._load_actor_prefs()
+        elected = {}
+        for h, entries in prefs.items():
+            for sid, entry in entries.items():
+                actor = entry.get('actor') if isinstance(entry, dict) else None
+                if not actor:
+                    continue
+                n = int(entry.get('seq') or 0) if isinstance(entry, dict) else 0
+                if actor not in elected or n > elected[actor][2]:
+                    elected[actor] = (sid, h, n, entry if isinstance(entry, dict) else {})
+        bindings = {}
+        for actor, (sid, h, _n, entry) in elected.items():
+            b = {'sid': sid, 'host': h}
+            t = entry.get('type')
+            if t:
+                b['type'] = str(t)
+            if t == 'human':
+                b['user_id'] = str(entry.get('user_id') or '')   # human 恒带：字段框架先立住（待补充 user id 存储逻辑）
+            bindings[actor] = b
+        return {'ok': True, 'bindings': bindings, 'hosts': prefs}
+
+    # ── 设备登记账（2026-10-11 刀F，作者拍板「登录要有实体」）────────────────
+    # 身份自持（localStorage）解决了「多 user 共用一页」，但 hub 一直不知道
+    # 「哪台设备是哪个 user」——交卷落账的 user 取自席位镜像，提交者是谁全凭
+    # 页面自觉，「替别人说话」只有页面级防线。这本账把登录变成实事：设备首次
+    # 登录生成随机设备号，登录/开机上报 hub 落账；交卷与认领按「设备的登记
+    # user」对号，不是席位主人就响亮拒收（登记制不是认证：治「乱」不治冒充，
+    # 蓄意自报他人 user 防不住，要管住另立认证）。
+    # 账本形状：{"seq": N, "devices": {dev_id: {user_id, name, last_seen}}}——
+    # 同 cast/actor 两本账的成例：每次现读盘（文件=唯一正身）、原子落盘、
+    # 坏件/缺件=空账。同设备重复登录=覆盖（换 user 以最后一次为准）。
+
+    def _logins_path(self) -> str:
+        return os.path.join(self.dir_path, 'logins.json')
+
+    def _load_logins(self):
+        """读 logins.json，返回 (devices, seq)。每次现读盘——文件是唯一正身。"""
+        devices, seq = {}, 0
+        try:
+            with open(self._logins_path(), encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get('devices'), dict):
+                    devices = data['devices']
+                seq = int(data.get('seq') or 0)
+        except (OSError, ValueError):
+            pass
+        return {k: (v if isinstance(v, dict) else {}) for k, v in devices.items()}, seq
+
+    def _persist_logins(self, devices: dict, seq: int) -> None:
+        """logins.json 原子落盘（tmp+replace，同 actor-preferences）。"""
+        try:
+            tmp = self._logins_path() + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({'seq': int(seq), 'devices': devices or {}}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, self._logins_path())
+        except OSError:
+            pass
+
+    def user_login(self, device_id, user_id, name='') -> dict:
+        """设备登记（登录门放行那拍与每次开机上报）：{device_id, user_id, name?}。
+        同设备重复上报覆盖（换 user 以最后一次为准）；last_seen=登记时刻。
+        2026-10-11 刀H：同一拍把身份落进 Chronica users 表（_user_writer 注入，
+        用户拍板「认领本机身份的时候直接在 Chronica 里建一个新的 user 条目，
+        user id 和 user name 各填一项；同一 user id 改了显示名就直接改）——
+        注入缺席（测试 hub）只落 logins.json。"""
+        dev = str(device_id or '').strip()
+        uid = str(user_id or '').strip()
+        if not dev or not uid:
+            return {'ok': False, 'error': 'device_id and user_id required'}
+        nm = str(name or '').strip()
+        with self._lock:
+            devices, seq = self._load_logins()
+            devices[dev] = {'user_id': uid,
+                            'name': nm,
+                            'last_seen': int(time.time() * 1000)}
+            self._persist_logins(devices, seq + 1)
+        if self._user_writer is not None:
+            try:
+                self._user_writer(uid, nm)
+            except Exception as exc:
+                sys.stderr.write(f"[hub] user 落账失败（user_id={uid}）: {exc!r}\n")
+        # 显示名可能变（改名/换 user）→ 全表失效（刀H：下次 _compose 现算）
+        self._display_cache.clear()
+        return {'ok': True}
+
+    def device_user_of(self, device_id) -> str:
+        """设备登记的 user（交卷/认领闸的对号依据）。未登记=空串。"""
+        with self._lock:
+            devices, _seq = self._load_logins()
+        e = devices.get(str(device_id or '').strip())
+        if isinstance(e, dict):
+            return str(e.get('user_id') or '')
+        return ''
 
     def announce(self, source: str, upserts=None, delist=None, bind_sid=None,
                  order=None) -> dict:
@@ -2251,6 +2573,9 @@ class ProjectionHub:
             row['job_id'] = f['job_id']   # 织入副本的出处标（会话账本段行也认得出哪场戏）
         if f.get('role') in _SECTION_ROLES:
             row['role'] = f['role']   # 段角色标（显示策略用，2026-09-20）
+            # 人类行显示名不进账本（2026-10-11 刀H 裁决）：行里 actor 恒裸名
+            # （身份键纯净），括号显示名在**读时**由 _compose 叠加——认领/改名
+            # 发生时段行早已写成，写时烙名会留下冲不掉的旧名。
         out = self._append_row_obj(book, row, host)
         if out is None:
             return False
@@ -2357,18 +2682,32 @@ class ProjectionHub:
         return self._push_drafts(book, seg)
 
     def _compose(self, book: _JobBook, row: dict) -> dict:
-        """行 + 本段草稿的合成态（页面看到的就是它）。没草稿时原样返回。
+        """行 + 本段草稿 + 人类显示名的合成态（页面看到的就是它）。
         草稿只贴给**还开着**的段：段一收口，草稿早已吸收/转正完（见 _seg_fill），
-        此后晚到的增量一律不再生效——否则收口的块会重新长出「正在写」。持锁调用。"""
-        seg = row.get('seg')
-        if not seg or not row.get('open'):
-            return row
-        slots = book.drafts.get(str(seg))
-        if not slots:
-            return row
-        out = dict(row)
-        out['drafts'] = [dict(it) for it in sorted(slots.values(), key=_draft_slot_order)]
-        return out
+        此后晚到的增量一律不再生效——否则收口的块会重新长出「正在写」。
+        人类显示名（2026-10-11 刀H，用户拍板「人类席的 actor name 还是 actor
+        name，但后面应该有括号里是显示名」）：读时叠加——账本行 actor 恒裸名
+        （身份键纯净），此处按绑定账+user 表换成 '@人类1（猫猫）'；名字槽与
+        行 actor 一起换（页面两处都可能读）。认领/改名后下一次读自动是新名。
+        无事可干时原样返回（没拷贝=热路零开销）。持锁调用。"""
+        out = None
+        disp = self._display_of_row(book, row)
+        if disp:
+            out = dict(row)
+            out['actor'] = disp
+            items = row.get('items')
+            if isinstance(items, list):
+                out['items'] = [({**it, 'text': disp}
+                                 if isinstance(it, dict) and str(it.get('kind')) == 'name'
+                                 else it)
+                                for it in items]
+        if row.get('open'):
+            seg = row.get('seg')
+            slots = book.drafts.get(str(seg)) if seg else None
+            if slots:
+                out = dict(out if out is not None else row)
+                out['drafts'] = [dict(it) for it in sorted(slots.values(), key=_draft_slot_order)]
+        return out if out is not None else row
 
     def _push_drafts(self, book: _JobBook, seg) -> bool:
         """草稿变了 → 把所属段行的合成态推给看得见它的人（页面只认 row-update）。
@@ -2513,14 +2852,17 @@ class ProjectionHub:
             book.src_seqs.add(fill_src)   # 幂等键入册（同拍重放不再落第二遍）
         book.rows[idx] = new_row
         if closing and str(new_row.get('role') or '') == 'human' \
+                and self._waiting_seat_of_row(new_row) is not None \
                 and idx < len(book.rows) - 1 \
                 and any(str(it.get('kind') or '') not in _UNSPOKEN_HEAD_KINDS
                         for it in (new_row.get('items') or [])):
-            # 人类发言按完成时间插入排序（2026-09-27 用户拍板，方案B）：人类段
-            # 仍照旧在 human_wait 那拍开段占号（showprompt/prompt 头部槽随时可读、
-            # 等待块照常可见），人真正交卷、段收口这一拍把整段搬到账末重新落号。
-            # 判据复用落幕扫除同款「有产出」标准：说了话才搬，没说话的空段留给
-            # 落幕扫除；已是账末不搬（无意义的行号翻动）；AI 段一律不搬。
+            # 人类发言按完成时间插入排序（2026-09-27 用户拍板，方案B）。2026-10-12
+            # 换轴后人类段在交卷那拍成型、本就落账末，正常路径不走这里；搬家只兜
+            # 「段先在」的旧路/极端时序（世代键修正等）——席位还在册的收口段把整段
+            # 搬到账末重新落号。判据复用落幕扫除同款「有产出」标准：说了话才搬，
+            # 没说话的空段留给落幕扫除；已是账末不搬（无意义的行号翻动）；AI 段
+            # 一律不搬；席位已离册（收麦完成）也不搬——离册段的收口 row-update 是
+            # 给所有看得见的人上墙的普通行，翻号只会把别人的行搅动。
             return self._seg_relocate_to_end(book, new_row, idx)
         self._rewrite_journal_line(book, old, new_row)
         # 广播按【行本体】过滤视角（ctrl 帧顶层没有 zone，拿帧去 filter 会
@@ -2779,13 +3121,22 @@ class ProjectionHub:
             except queue.Full:
                 pass
 
-    def _apply_view_policy(self, book: '_JobBook', view: str, row: dict):
+    def _apply_view_policy(self, book: '_JobBook', view: str, row: dict,
+                           viewer_user: str = ''):
         """显示策略（VIEW_POLICY，模块顶常量）的行级执行——只动出料拷贝，
         账本原文分毫不动。按视角类别扣下受管槽（prompt/cot/react 过程类）；
         showprompt/台词/名字/公告等不受管槽照走。整行剪空 → None（不露
         「有货被藏」的空壳）。非 section / 无槽行原样返回。持锁调用。
         上帝视角同样过矩阵（2026-09-20 用户定案：AI 的 prompt 全程不显示——
-        包括上帝窗），god 行照常量执行，无特殊放行。"""
+        包括上帝窗），god 行照常量执行，无特殊放行。
+        viewer_user（2026-10-12 换轴）：刀G 的「别人的等待段整行扣」行透镜随
+        「等待=席位不是段」退役——等待段不再开行，行层只剩心搏闸（_row_user_gate
+        改判 _row_heartbeat_gate）：交卷半拍的 row-update 仍带着「在册」事实出门
+        （human_done 晚于交卷半拍），晚到的观者不得把这段当等待段扣下——否则
+        段凭空少一行，要刷新才看得见（本次换轴要治的旧病）。空=无身份观者/上帝
+        豁免，行闸不咬（零回归）。"""
+        if self._row_heartbeat_gate(view, row, viewer_user):
+            return None
         vclass, vactor = self._policy_class(book, view)
         items = row.get('items')
         drafts = row.get('drafts')
@@ -2823,17 +3174,9 @@ class ProjectionHub:
         return out
 
     def _human_prompt_live(self, row: dict) -> bool:
-        """本行的 prompt 槽是否该显示=该席人类是否正在等待（持锁调用）。按段键
-        对席位镜像；段键两种形态（带宿主 w:<host>:<wait_key> / 裸 w:<wait_key>）
-        都用「以席位 wait_key 收尾」对上，宿主段在不在都不误判。"""
-        seg = str(row.get('seg') or '')
-        if not seg or not self._waiting:
-            return False
-        for s in self._waiting.values():
-            wk = str(s.get('wait_key') or '')
-            if str(s.get('seg') or '') == seg or (wk and seg.endswith(':' + wk)):
-                return True
-        return False
+        """本行的 prompt 槽是否该显示=该席人类是否正在等待（持锁调用）。段键
+        对席位镜像的判据收口在 _waiting_seat_of_row（刀G 抽身共用，防漂移）。"""
+        return self._waiting_seat_of_row(row) is not None
 
     def _resolve_god_view(self, view: str, job_id=None):
         """'god:<host>' → 本场上帝视角格（'host:sid' 字符串）。
@@ -2855,7 +3198,10 @@ class ProjectionHub:
         stage = self._god_stage_of(int(job_id), host)
         return ('%s:%s' % (host, stage[1])) if stage else None
 
-    def snapshot(self, job_id, view: str = 'god', after: int = 0, win=None) -> dict:
+    def snapshot(self, job_id, view: str = 'god', after: int = 0, win=None,
+                 viewer_user: str = '') -> dict:
+        # viewer_user（刀G user 透镜）：观者登录 user——别人的等待段从快照
+        # 整行扣下（_apply_view_policy 行闸）。上帝视角/空=不过透镜（零回归）。
         # god 族视角（2026-09-21 起）：解析到本场上帝视角格的会话账本——
         # 【2026-10-06 用户拍板】一场戏唯一的上帝视角=开演的那个会话，读法
         # 定格到开演格、不读主会话指针。**裸 god 同义**（2026-09-22「刷新即
@@ -2900,7 +3246,8 @@ class ProjectionHub:
                 if r['n'] <= after or not view_filter(view, r) \
                         or self._foreign_owner_row(book.job_id, r):
                     continue
-                prow = self._apply_view_policy(book, view, self._compose(book, r))
+                prow = self._apply_view_policy(book, view, self._compose(book, r),
+                                               viewer_user=viewer_user)
                 if prow is not None:
                     rows.append(prow)
             rows, elided = _window_rows(rows, win)
@@ -2913,14 +3260,17 @@ class ProjectionHub:
             book = self._book(int(job_id))
             return [self._compose(book, r) for r in book.rows]
 
-    def range_rows(self, sub, direction: str, lo, hi, job=None) -> dict:
+    def range_rows(self, sub, direction: str, lo, hi, job=None, budget=None) -> dict:
         """窗口展开读取（2026-10-08 窗口化配套，WS ctrl 'range'）：省略号中间
         的 (lo, hi) 行号开区间里，按 sub 当前解析路径（god 订阅=会话读法、其余=
-        job 读法，与 _push_snapshot 完全同源）取可见行，从头按 sub.win 预算切块
-        ——跨线行整行带走（「消息不要截断」同尺）。direction 'dn'=从头往后
-        （头段向下展开）、'up'=从尾往前（尾段向上展开）。met=区间已取空（另
-        一侧接上了，页面据此摘掉省略号）。读法直接复用 snapshot/snapshot_session
-        ——展开看到的行与快照给的行必然同源同滤，不造第二套读法。持锁调用。"""
+        job 读法，与 _push_snapshot 完全同源）取可见行，从头按预算切块——跨线行
+        整行带走（「消息不要截断」同尺）。direction 'dn'=从头往后（头段向下
+        展开）、'up'=从尾往前（尾段向上展开）。met=区间已取空（另一侧接上了，
+        页面据此摘掉省略号）。读法直接复用 snapshot/snapshot_session——展开看到
+        的行与快照给的行必然同源同滤，不造第二套读法。持锁调用。
+        budget=本请求的预算覆写（2026-10-12 第二刀）：页面首屏按连接预算
+        （?win= 压小到 256KB，手机秒咬），展开钮按请求带足 1MB——单侧 1MB 的
+        拍板形态由展开保住，缺省仍落连接预算（老页面零回归）。"""
         direction = 'up' if direction == 'up' else 'dn'
         empty = {'dir': direction, 'rows': [], 'met': True}
         try:
@@ -2930,7 +3280,7 @@ class ProjectionHub:
             return empty
         if lo is None or hi is None or lo >= hi:
             return empty
-        budget = sub.win or _SNAP_WIN_BYTES
+        budget = budget or sub.win or _SNAP_WIN_BYTES
         if sub.god_host is not None:
             sess = self._resolve_god_view('god:%s' % sub.god_host, sub.job_id)
             if sess is None:
@@ -3101,30 +3451,80 @@ class ProjectionHub:
             e['jobs'].sort()   # job 号升序=开演顺序（场次快照拼接同尺）
         return out
 
-    def snapshot_chronica(self, session_id, view: str = 'god', after: int = 0) -> dict:
+    def _chronica_rows_locked(self, session_id, view: str) -> tuple:
+        """整场拼接行的唯一读法（snapshot_chronica 与 chronica_range 同源同滤
+        ——展开看到的行与快照给的行必然一致，不造第二套读法）。持锁调用。
+        返回 (rows, jids, next_off)。"""
+        rows, jids, next_off = [], [], 0
+        jobs = [e for e in self.chronica_sessions() if e['session'] == session_id]
+        for jid in jobs[0]['jobs'] if jobs else []:   # 已升序：开演顺序
+            snap = self.snapshot(jid, view, 0)
+            if snap.get('job') is None:
+                continue
+            jids.append(jid)
+            next_off += snap['next'] + 1
+            rows.extend(snap['rows'])
+        return rows, jids, next_off
+
+    def snapshot_chronica(self, session_id, view: str = 'god', after: int = 0,
+                          win=None) -> dict:
         """整场快照（2026-09-29 拍板）：同一台账场次下的所有 job 账按 job 号升序
         依次拼接（用户裁决：「依次显示」——job 号即开演顺序，块内保持各账本行序
         与行号；不按时间戳交错）。每 job 块独立跑 snapshot 同尺三道闸（视角
         过滤/显示策略/信任集），next=各块 next 的累计偏移（「j<job>:<n>」）供
-        增量拉取；直播块不进整场视图（易失过程态，整场回放是复盘镜头）。"""
+        增量拉取；直播块不进整场视图（易失过程态，整场回放是复盘镜头）。
+        win=窗口化单侧预算字节（2026-10-12：10-08 那刀只盖了 WS 单场路径，
+        整场回放这条 REST 拼接被漏在外面，14MB 的台账场次手机上照旧拉全量、
+        几十秒——用户报「省略没起到效果」的根因即此）：头尾各 win 字节、中间
+        省略；elided 的边界是**拼接列表的位置**（pos=True——多本 job 拼接行号
+        跨块撞号，按行号对不了账），展开走 /chronica/range（chronica_range）
+        按同尺位置切。None=全量（REST 老消费方零回归）。"""
         session_id = int(session_id)
         with self._lock:
-            jobs = [e for e in self.chronica_sessions() if e['session'] == session_id]
-            if not jobs:
+            rows, jids, next_off = self._chronica_rows_locked(session_id, view)
+            if not jids:
                 return {'proto': PROTO_VERSION, 'chronica': session_id,
-                        'view': view, 'rows': [], 'next': 0, 'jobs': []}
-            rows = []
-            next_off = 0
-            jids = []
-            for jid in jobs[0]['jobs']:   # 已升序：开演顺序
-                snap = self.snapshot(jid, view, 0)
-                if snap.get('job') is None:
-                    continue
-                jids.append(jid)
-                next_off += snap['next'] + 1
-                rows.extend(snap['rows'])
+                        'view': view, 'rows': [], 'next': 0, 'jobs': [],
+                        'elided': None}
+            rows, elided = _window_rows(rows, win, pos=True)
             return {'proto': PROTO_VERSION, 'chronica': session_id, 'view': view,
-                    'rows': rows, 'next': next_off - 1, 'jobs': jids}
+                    'rows': rows, 'next': next_off - 1, 'jobs': jids,
+                    'elided': elided}
+
+    def chronica_range(self, session_id, view: str, direction: str,
+                       head_end, tail_start, win=None) -> dict:
+        """整场窗口展开读取（2026-10-12，REST /chronica/range）：省略号中间
+        (head_end, tail_start) **位置**开区间里的行，按预算切块——跨线行整行
+        带走（「消息不要截断」同尺）。direction 'dn'=从头往后（头段向下展开）、
+        'up'=从尾往前（尾段向上展开，到货即倒序块）；met=区间已取空（页面据此
+        摘省略号）。读法复用 _chronica_rows_locked（与 snapshot_chronica 同源
+        同滤）。边界对不上（越界/换场竞态）回空块 met=True，页面安静摘省略号
+        ——与 WS range_rows 的哑火语义同尺。"""
+        direction = 'up' if direction == 'up' else 'dn'
+        empty = {'dir': direction, 'rows': [], 'met': True}
+        try:
+            lo = int(head_end) if head_end is not None else None
+            hi = int(tail_start) if tail_start is not None else None
+        except (TypeError, ValueError):
+            return empty
+        if lo is None or hi is None or lo >= hi:
+            return empty
+        budget = win or _SNAP_WIN_BYTES
+        session_id = int(session_id)
+        with self._lock:
+            rows = self._chronica_rows_locked(session_id, view)[0]
+        if lo < -1 or hi > len(rows):
+            return empty
+        mid = rows[lo + 1:hi]
+        if direction == 'up':
+            mid = mid[::-1]
+        out, acc = [], 0
+        for r in mid:
+            acc += _row_bytes(r)
+            out.append(r)
+            if acc >= budget:
+                break
+        return {'dir': direction, 'rows': out, 'met': len(out) == len(mid)}
 
     def _god_stage_of(self, job_id, host=None):
         """本场上帝视角格（2026-10-06 用户拍板「看这个 job 是哪个 host-session
@@ -3205,7 +3605,11 @@ class ProjectionHub:
         id = 'actor:<基形>'（裸，花名册/出场天然合一），条目带 hosts=[出场宿主…]
         （去重，供菜单行尾挂 [host] 铭牌；没上过场的角色无标签——花名册开演
         即列，标签随第一段落地浮现）。旧深链 'actor:<host>:<基形>' 保持可读
-        （_view_actor 按末节取基形，指向同一扇窗）。"""
+        （_view_actor 按末节取基形，指向同一扇窗）。
+
+        humans（2026-10-11 双user 刀I）：本场剧本的人类演员 @名清单（flow_start
+        捎带、见 set_cast）——投影页「认领角色」钮据此显隐与列下拉。老 hub/
+        老场次没有这份名单=空表，消费端零回归（页面钮不显）。"""
         with self._lock:
             plan = self.view_plan(job_id)   # 视角规则单源（2026-10-03，见其注释）
             job_id = plan['job']
@@ -3227,7 +3631,8 @@ class ProjectionHub:
                 base.append({'id': 'chronica:%d' % csid,
                              'name': '整场回放', 'chronica': csid})
             if job_id is None:
-                return {'job': None, 'views': base, 'hosts': all_hosts}
+                return {'job': None, 'views': base, 'hosts': all_hosts,
+                        'humans': []}
             job_id = int(job_id)
             book = self._book(job_id)
             # 基形去重：一角色一条。显示名取长名（带括号更清楚，2026-09-19 拍板）；
@@ -3274,7 +3679,8 @@ class ProjectionHub:
                 h = str(ent.get('host') or '').strip()
                 a['hosts'] = [h] if h else []
             return {'job': book.job_id, 'views': base + actors,
-                    'hosts': self._hosts_sorted()}
+                    'hosts': self._hosts_sorted(),
+                    'humans': list(self._humans.get(job_id, []))}
 
     def _hosts_sorted(self) -> list:
         """见过的 host 名（含本场行里出现过的），排序去重。持锁调用。"""
@@ -3298,6 +3704,11 @@ class ProjectionHub:
                     names = [str(a) for a in data['actors'] if str(a).strip()]
                 if isinstance(data.get('display'), dict):
                     disp = {str(k): str(v) for k, v in data['display'].items()}
+                # 人类演员清单（2026-10-11 刀I）：与花名册同文件——旧文件没这
+                # 一格（加此键之前开的场）就当没记过，页面认领钮自然不显。
+                if isinstance(data.get('humans'), list):
+                    self._humans[job_id] = [str(h) for h in data['humans']
+                                            if str(h).strip()]
                 if isinstance(data.get('souls'), dict):
                     self._souls[job_id] = {str(k): str(v) for k, v in data['souls'].items()
                                            if str(k).strip() and str(v).strip()}
@@ -3326,9 +3737,16 @@ class ProjectionHub:
         self._cast_of(job_id)   # 同一文件——顺带确保两侧都已装载
         return self._display.get(job_id, {})
 
-    def set_cast(self, job_id, actors) -> None:
-        """开演花名册登记（桥在 flow_start 现场喂）：内存 + cast.json 原子落盘。"""
+    def set_cast(self, job_id, actors, humans=None) -> None:
+        """开演花名册登记（桥在 flow_start 现场喂）：内存 + cast.json 原子落盘。
+
+        humans（2026-10-11 双user 刀I）：剧本里 human 型演员的 @名清单，随花名册
+        一起捎带——投影页「认领角色」钮的下拉只列它（解析权在引擎，桥只捎带，
+        不另起第二份剧本解析，同 _hub_display 的裁决）。None=调用方没捎（老桥/
+        程序化调用），保持库里原值不动；给了空表=这剧本没有人类角色（显式清）。"""
         names = [str(a).strip() for a in (actors or []) if isinstance(a, str) and a.strip()]
+        human_names = None if humans is None else [
+            str(h).strip() for h in humans if isinstance(h, str) and str(h).strip()]
         job_id = int(job_id)
         # 开演定格上收 hub（2026-09-25，job 2569 实证缺口）：flow_start 现场若
         # Job 选角账缺页，就地从偏好账誊写——此前只有 dsh 在宿主侧开演后自己补
@@ -3337,8 +3755,15 @@ class ProjectionHub:
         # 档案存在，自然跳过，不重定格。
         if not os.path.exists(self._cast_job_path(job_id)):
             self.cast_job_snapshot(job_id)
+        # 演员账同拍定格（2026-10-10 用户拍板「演出中演员不许改绑，改绑下一次
+        # job 生效」）：开演那一刻把演员偏好账誊进定格账——演出中产信改寄只认
+        # 这份。方法内自带「已有条目原样保留」，续跑重入不换人。
+        self.actor_job_snapshot(job_id)
         with self._lock:
+            self._cast_of(job_id)   # 确保已装载（humans 随 cast.json 一起进来，不重读盘）
             self._cast[job_id] = names
+            if human_names is not None:
+                self._humans[job_id] = human_names
             self._display.setdefault(job_id, {})
             self._persist_meta(job_id)
 
@@ -3384,6 +3809,7 @@ class ProjectionHub:
                 json.dump({'actors': self._cast.get(job_id, []),
                            'display': self._display.get(job_id, {}),
                            'souls': self._souls.get(job_id, {}),
+                           'humans': self._humans.get(job_id, []),
                            'owners': owners},
                           f, ensure_ascii=False)
             os.replace(tmp, os.path.join(book_dir, 'cast.json'))
@@ -3475,10 +3901,256 @@ class ProjectionHub:
         优先——见 human_input；单实例下两词同值，兜底等于原路径）。"""
         self._mailbox_host = str(host or '')
 
+    def set_user_writer(self, fn) -> None:
+        """桥注入 user 落账口（2026-10-11 刀H，femo_api.upsert_user）：登录/
+        改身份这拍在 Chronica users 表建/改条目。None=没注入（测试 hub），
+        登记照常落 logins.json，只是不落 user 表。"""
+        self._user_writer = fn
+
+    def set_user_name_of(self, fn) -> None:
+        """桥注入 user 显示名查询（2026-10-11 刀H，femo_api.get_user_name）：
+        人类席/段行的括号名（@人类1（猫猫））用它解析；None=不加括号名。"""
+        self._user_name_of = fn
+
+    def _seat_user_of(self, job_id, actor) -> str:
+        """等待席的 user（2026-10-11 双user 刀C）：从本场演员定格账 human 型
+        条目取（开演收养的同一本账）。查不到/非人类条目=空串（席位无人认领，
+        页面输入框不亮）。驿站查账纪律：引擎只报 actor，user 由这一层解析。"""
+        try:
+            frozen = (self.actor_job_view(int(job_id)).get('cast') or {})
+        except (OSError, ValueError, TypeError):
+            return ''
+        e = frozen.get(str(actor or ''))
+        if isinstance(e, dict) and e.get('type') == 'human':
+            return str(e.get('user_id') or '')
+        return ''
+
+    def _display_map(self, job_id) -> dict:
+        """本场「裸 actor → 显示名形态」表（2026-10-11 刀H）：人类 actor 绑了
+        user 且 user 表有显示名 → '@人类1（猫猫）'。读定格账（human 型条目）
+        + users 表，一次建成小幅 TTL 缓存（5s）——_compose 是每行每拍的热路，
+        不能逐行打盘。认领（actor_job_entry_put）与身份登记（user_login）两处
+        写点显式失效，TTL 只兜底外因。返回 {} = 无显示名可叠。"""
+        try:
+            jid = int(job_id)
+        except (TypeError, ValueError):
+            return {}
+        now = time.time()
+        hit = self._display_cache.get(jid)
+        if hit is not None and now - hit[0] < 5.0:
+            return hit[1]
+        m = {}
+        if self._user_name_of is not None:
+            try:
+                cast = (self.actor_job_view(jid).get('cast') or {})
+            except (OSError, ValueError, TypeError):
+                cast = {}
+            for actor, e in cast.items():
+                if not (isinstance(e, dict) and e.get('type') == 'human'):
+                    continue
+                uid = str(e.get('user_id') or '')
+                if not uid:
+                    continue
+                try:
+                    nm = str(self._user_name_of(uid) or '').strip()
+                except Exception:
+                    nm = ''
+                if nm:
+                    m[_base_name(str(actor))] = f"{actor}（{nm}）"
+        self._display_cache[jid] = (now, m)
+        if len(self._display_cache) > 64:   # 防无界（多场长跑）：裁最旧
+            for k in sorted(self._display_cache,
+                            key=lambda x: self._display_cache[x][0])[:16]:
+                self._display_cache.pop(k, None)
+        return m
+
+    def _display_of_row(self, book, row) -> str:
+        """行的人类显示名（无=空串）。job 键：织入副本看行上的出处标，其余看
+        本账本号；会话账本兜底行（无 int 场号）不叠。只看 role='human'。"""
+        if str(row.get('role') or '') != 'human':
+            return ''
+        actor = str(row.get('actor') or '')
+        if not actor or self._user_name_of is None:
+            return ''
+        jid = row.get('job_id')
+        if not isinstance(jid, int):
+            jid = book.job_id if isinstance(book.job_id, int) else None
+        if jid is None:
+            return ''
+        return self._display_map(jid).get(_base_name(actor), '')
+
+    def _enrich_seat_user(self, seat: dict) -> dict:
+        """席位镜像补 user（刀C）：有 job 有 actor 就查定格账；查不到原样。
+        2026-10-11 刀H：人类席带 actor_display（@人类1（显示名））——席位
+        actor 本身保持裸名（绑定账按全名精确对号，显示形态不进键），括号名
+        只进展示字段，页面 seatWho 优先用它。显示名走 _display_map 单源。"""
+        if isinstance(seat, dict) and seat.get('job_id') is not None \
+                and seat.get('actor'):
+            actor = str(seat.get('actor'))
+            if seat.get('user') is None:
+                u = self._seat_user_of(seat.get('job_id'), actor)
+                if u:
+                    seat = {**seat, 'user': u}
+            if str(seat.get('user') or '') and self._user_name_of is not None:
+                disp = self._display_map(seat.get('job_id')).get(_base_name(actor), '')
+                if disp:
+                    seat = {**seat, 'actor_display': disp}
+        return seat
+
+    # ── 等待席与心搏闸（2026-10-11 刀G 立镜，2026-10-12 换轴）─────────────
+    # 刀G 作者拍板：等待段不是真正的段——每个人只看见自己的等待段。2026-10-12
+    # 换轴落地：等待段不再开行（等待=席位不是段），「每个人类视角只能看见自己
+    # 的输入框」由等待帧透镜在席位通道实现；行透镜退役，只留心搏闸——交卷半拍
+    # 的 row-update 仍带着「在册」事实出门，晚到的观者不得扣下（凭空少一行=
+    # 要刷新才看得见的旧病）。上帝视角豁免；无身份连接豁免（dsh 投影窗零回归）。
+
+    def _viewer_has_identity(self, job_id, user) -> bool:
+        """观者在本场是否已领人类身份：演员定格账 human 条目 user_id 对上
+        （与 _seat_user_of 同一本账）。未认领席的可见性靠它判（领过身份的人
+        看「当然不是自己身份」的无主席=不可见；还没领的才看得见、可认领）。"""
+        try:
+            cast = (self.actor_job_view(int(job_id)).get('cast') or {})
+        except (OSError, ValueError, TypeError):
+            return False
+        for e in cast.values():
+            if isinstance(e, dict) and e.get('type') == 'human' \
+                    and str(e.get('user_id') or '') == str(user or ''):
+                return True
+        return False
+
+    def _waiting_seat_of_row(self, row: dict):
+        """行 → 在册等待席位（持锁调用）。段键两种形态（带宿主
+        w:<host>:<wait_key> / 裸 w:<wait_key>）都用「以席位 wait_key 收尾」
+        对上——_human_prompt_live 的既有判据抽身成席位查找，行透镜同源。"""
+        seg = str(row.get('seg') or '')
+        if not seg or not self._waiting:
+            return None
+        for s in self._waiting.values():
+            wk = str(s.get('wait_key') or '')
+            if str(s.get('seg') or '') == seg or (wk and seg.endswith(':' + wk)):
+                return s
+        return None
+
+    def _seat_visible_to(self, view, viewer_user, seat) -> bool:
+        """等待席对本观者可见否（透镜单源判据，行闸与等待帧共用）：
+        - 上帝视角（god / god:*）豁免——看见一切等待段（作者拍板，不吃透镜）；
+        - 无身份连接豁免（dsh 投影窗/旧客户端零回归——透镜没有观者可对）；
+        - 有主席：只有主人可见；
+        - 无主席（未认领）：本场还没领人类身份的人才可见（可认领）；已领的
+          不可见——「领过别的身份的，当然不是这个身份」（作者拍板）。"""
+        v = str(view or 'god')
+        if v == 'god' or v.startswith('god:'):
+            return True
+        vu = str(viewer_user or '').strip()
+        if not vu:
+            return True
+        seat = seat or {}
+        su = str(seat.get('user') or '').strip()
+        if not su:
+            try:
+                jid = int(seat.get('job_id'))
+            except (TypeError, ValueError):
+                return True
+            return not self._viewer_has_identity(jid, vu)
+        return su == vu
+
+    def _waiting_for_sub(self, sub) -> list:
+        """本订阅可见的等待席清单（透镜过滤后；持锁调用）。"""
+        return [dict(s) for s in self._waiting.values()
+                if self._seat_visible_to(sub.view, sub.user, s)]
+
+    def _waiting_frame_for(self, sub) -> str:
+        """本订阅的 ctrl:waiting 帧（透镜过滤；持锁调用）。set_waiting /
+        refresh_waiting_users / 身份改签重推共用一份——每订阅者现算，不再
+        全场无差别广播同一份。"""
+        return json.dumps({'ctrl': 'waiting', 'waiting': self._waiting_for_sub(sub)},
+                          ensure_ascii=False)
+
+    def _row_heartbeat_gate(self, view, row, viewer_user) -> bool:
+        """行层心搏闸（持锁调用）：True=整行扣下。三查：
+        ① 人类段（role=human）且整段还是「等待形状」（items 全是头部三件套，
+        无 say/cot 等产出）——交卷成型的台词段（哪怕席位还挂在册：human_done
+        晚半拍）一律放行照走 scope，这是 2026-10-12 换轴要治的旧病（旧透镜
+        只看席位在册，交卷半拍把别人的成型段扣下=要刷新才看得见）；
+        ② 该席仍在册（不在册的纯头部段=已收口的哑段，由落幕扫除处理，不劳闸）；
+        ③ 对本观者不可见（_seat_visible_to 单源：有主≠自己 / 无主席且已领身份
+        ——「等待对非主人是『从未有过』」（作者拍板）；自己的等待段与可认领的
+        无主席段照旧可见）。上帝视角/无身份连接豁免（零回归）。持锁调用。"""
+        v = str(view or 'god')
+        if v == 'god' or v.startswith('god:'):
+            return False
+        if not str(viewer_user or '').strip():
+            return False
+        if str(row.get('role') or '') != 'human':
+            return False
+        for it in (row.get('items') or []):
+            if str(it.get('kind') or '') not in _UNSPOKEN_HEAD_KINDS:
+                return False
+        seat = self._waiting_seat_of_row(row)
+        if seat is None:
+            return False
+        return not self._seat_visible_to(v, viewer_user, seat)
+
+    def _seat_seg_live_fix(self, seat):
+        """席位 seg 对齐在段（2026-10-11 实案 j2731 修补）：EventProjector 的
+        human_wait 整表推送报的是引擎路由键（无世代），迟到一拍就把 _seg_open
+        让位时改签的世代段 seg 冲回旧键；daemon 重启后续跑时段本来就开着、
+        book.segs 路由重建后还指回已收口的旧代行、更没有新的 seg_open 来重修
+        ——席位 seg 停在旧键，页面 seatForSeg 按段键精确对号对不上开着的
+        :gN 段行，输入框永远不亮（实案：同场 @人类2 恰好最后被修照常能输入、
+        @人类1 被冲掉不能，不对称暴露）。这里倒序扫账本找「该键当前开着的
+        段行」（世代剥后缀比基形，_seg_base_gen 同源），把 seg 改签过去——
+        幂等、次序无关、重启恢复自愈。持锁调用。"""
+        seg = str(seat.get('seg') or '')
+        if not seg or seat.get('job_id') is None:
+            return seat
+        try:
+            book = self._books.get(int(seat['job_id']))
+        except (TypeError, ValueError):
+            return seat
+        if book is None:
+            return seat
+        base = _seg_base_gen(seg)[0]
+        if not base:
+            return seat
+        for r in reversed(book.rows):
+            if not r.get('open') or r.get('kind') != 'section':
+                continue
+            rs = str(r.get('seg') or '')
+            if rs and _seg_base_gen(rs)[0] == base:
+                if rs != seg:
+                    seat = dict(seat, seg=rs)
+                return seat
+        return seat
+
+    def refresh_waiting_users(self) -> int:
+        """现席重标 user（2026-10-11 刀E 认领配套）：认领把定格账补了空位之后，
+        在册席位逐席重查 user（从无到有=席位易主亮灯），有变化就重播等待态。
+        已有 user 的席不重查（演出中改绑不换主，拍板原样）。返回重标的席数。"""
+        with self._lock:
+            n = 0
+            for wk, seat in list(self._waiting.items()):
+                if seat.get('user') or not seat.get('job_id') or not seat.get('actor'):
+                    continue
+                u = self._seat_user_of(seat.get('job_id'), seat.get('actor'))
+                if u:
+                    ns = dict(seat)
+                    ns['user'] = u
+                    self._waiting[wk] = ns
+                    n += 1
+            if n:
+                for s in list(self._subs):
+                    try:
+                        s.q.put_nowait(self._waiting_frame_for(s))
+                    except queue.Full:
+                        pass
+        return n
+
     def set_waiting(self, state) -> None:
         """等待态入账（EventProjector 经 sink 调，事件线程拍）：存镜像 + 广播。
-        waiting 是**控制态不是行**：不过 VIEW_POLICY、不落账本，全订阅者无差别
-        广播——亮不亮输入框由页面拿它和自己的视角现算。
+        waiting 是**控制态不是行**：不过 VIEW_POLICY、不落账本；广播按订阅者
+        现算（_waiting_frame_for，刀G user 透镜——上帝/无身份连接全见，登录者
+        只见自己的+可认领的）——「亮不亮输入框」仍由页面拿它和自己的视角现算。
         2026-10-02 复数化（par 并发多条线各自等到人类）：镜像=有序 dict
         {wait_key: 席位}。入参三种：list=整表替换（EventProjector 的正身推法，
         序=human_wait 到达序）；dict=单席 upsert（/api feed 的单席老形态与单测
@@ -3498,19 +4170,19 @@ class ProjectionHub:
             if state is None:
                 self._waiting = {}
             elif isinstance(state, list):
-                self._waiting = {str(s.get('wait_key') or ''): dict(s)
+                self._waiting = {str(s.get('wait_key') or ''):
+                                 self._enrich_seat_user(
+                                     self._seat_seg_live_fix(dict(s)))
                                  for s in state if isinstance(s, dict)
                                  and str(s.get('wait_key') or '')}
             elif isinstance(state, dict):
                 wk = str(state.get('wait_key') or '')
                 if wk:
-                    self._waiting[wk] = dict(state)
-            msg = json.dumps({'ctrl': 'waiting',
-                              'waiting': self.current_waiting_unlocked()},
-                             ensure_ascii=False)
+                    self._waiting[wk] = self._enrich_seat_user(
+                        self._seat_seg_live_fix(dict(state)))
             for s in list(self._subs):
                 try:
-                    s.q.put_nowait(msg)
+                    s.q.put_nowait(self._waiting_frame_for(s))
                 except queue.Full:
                     pass   # 满队列=该连接已在断开流程，重连快照自带最新态
             for wk, seat in prev.items():
@@ -3554,11 +4226,17 @@ class ProjectionHub:
         with self._lock:
             return self.current_waiting_unlocked()
 
-    def human_input(self, wait_key, text, variables=None):
+    def human_input(self, wait_key, text, variables=None, actor=None,
+                    device_id=None):
         """投影页人类席交卷：校验当前等待 → 八维 speech 信进驿站（与 DSH 投影窗
         的 feedHumanNode、CLI 手写信同一出站口，桥出站轮询 ≤0.5s 喂引擎）。
         返回 (http_code, body)。信封词汇 body={'chat_text', variables?}——
         引擎 _try_apply_human_variables 直取（变量赋值绕过文本解析的根治路）。
+        actor（2026-10-10 随行格）：可选剧本角色名，随信封入账不路由；缺省取
+        等待镜像的执行者名（引擎报的权威，本侧现货）。
+        device_id（2026-10-11 刀F 交卷闸）：投影页恒带——设备登记 user 必须
+        ==席位 user 才放行（「替别人说话」的服务端闸，治「乱」不治冒充）；未带
+        =程序化调用/老调用方，不拦（登记制不是认证，闸的对手是无意串线）。
         不在这里清等待镜像：等引擎 human_done 事件自然收麦（≤1s），提交期间
         双击由 wait_key 校验+前端禁用双保险挡住（第二封成死信，无害）。"""
         text = str(text or '')
@@ -3582,6 +4260,21 @@ class ProjectionHub:
                              'error': 'engine is not waiting for human input'}
             return 409, {'ok': False, 'wait_key': _wk,
                          'error': 'wait_key mismatch (stale input?)'}
+        # 交卷闸（刀F）：席位有主才闸——设备的登记 user 必须就是席位 user。
+        # 登记查无此设备=老页面/换浏览器/清缓存，指路重新登录；对不上=替别人
+        # 交卷，响亮拒收（信不进柜，页面就地显示错误可改再发）。
+        _dev = str(device_id or '').strip()
+        if _dev:
+            _seat_user = str(w.get('user') or '').strip()
+            _reg_user = self.device_user_of(_dev)
+            if not _reg_user:
+                return 403, {'ok': False, 'wait_key': _wk, 'error':
+                             '这台设备还没登记（可能清了缓存或换了浏览器），'
+                             '刷新页面重新登录后再发言'}
+            if _seat_user and _reg_user != _seat_user:
+                return 403, {'ok': False, 'wait_key': _wk, 'error':
+                             f'这个席位是 {_seat_user} 的（这台设备登录的是 '
+                             f'{_reg_user}），不能替别人发言'}
         if self._mailbox is None:
             return 503, {'ok': False, 'wait_key': _wk,
                          'error': 'mailbox unavailable'}
@@ -3605,13 +4298,21 @@ class ProjectionHub:
         # ——那家的戏就卡死等人。_mailbox_host 降为等待态无 host 时的兜底
         # （单实例下两词同值，行为零变化）。
         target = str(w.get('host') or '') or self._mailbox_host
+        # actor 随行格（2026-10-10）：显式参数优先；缺省取等待镜像的 actor
+        # （等待席本来就是引擎报的执行者名现货）；空则不带。
+        _actor = str(actor if actor is not None else (w.get('actor') or '')).strip() or None
+        # user 随行格（2026-10-11 双user 刀C，作者拍板「Mailbox 自己查账，去找
+        # 正确的 User 投递」）：等待席镜像的 user（set_waiting 查定格账补的），
+        # 谁交的卷随信入账；查不到（未绑定席）不带。
+        _user = str(w.get('user') or '').strip() or None
         letter = self._mailbox.post(
             job_id=int(w.get('job_id') or 0),
             soul=str(w.get('actor') or 'human'),
             kind='speech', payload=text, action='send', delivery='urgent',
             who_move='customer_hook', who_require='system_require',
             target_host=target,
-            node=w.get('node'), ref=str(wait_key), body=body_payload)
+            node=w.get('node'), ref=str(wait_key), body=body_payload,
+            actor=_actor, user=_user)
         # wait_key 随回执（2026-10-02 复数化）：多席并发时投影页按它把受理/失败
         # 落到对应席位，不再只认「当前那一席」（各失败分支同款，见上）。
         return 200, {'ok': True, 'posted': True, 'wait_key': _wk,
@@ -3694,7 +4395,8 @@ class ProjectionHub:
                 msg if ('kind' in msg and 'n' in msg and 'ctrl' not in msg) else None)
             payload = json.dumps(msg, ensure_ascii=False)
             if row_src is not None:
-                prow = self._apply_view_policy(book, sub.view, row_src)
+                prow = self._apply_view_policy(book, sub.view, row_src,
+                                               viewer_user=getattr(sub, 'user', ''))
                 if prow is None:
                     continue   # 本视角下整行被策略扣下
                 payload = json.dumps(
@@ -3756,7 +4458,8 @@ class ProjectionHub:
             if pure_ctrl:
                 payload = data if data is not None else json.dumps(msg, ensure_ascii=False)
             elif row_src is not None:
-                prow = self._apply_view_policy(book, sub.view, row_src) \
+                prow = self._apply_view_policy(book, sub.view, row_src,
+                                               viewer_user=getattr(sub, 'user', '')) \
                     if book is not None else row_src
                 if prow is None:
                     continue   # 本视角下整行被策略扣下
@@ -3816,6 +4519,16 @@ class ProjectionHub:
             （WinError 10054 远程主机强迫关闭）打成整屏 traceback——浏览器
             预连接/页签关闭/桥重启时客户端先撤连接是家常便饭，全无害；print
             镜像里不该全是这个。其余异常照旧大声。"""
+            # 监听队列（accept backlog）缺省 5 → 128（2026-10-12）：引擎全家
+            # （投影/信柜/命令面/SSE）共用这一张嘴，慢客户端（手机 tailscale
+            # 拖大快照）占住工作线程、accept 循环饿死的窗口里，第 6 个起的新
+            # 连接被内核当场拒掉（ECONNREFUSED）。门铃心跳 10s 一拍，128 座
+            # = 短堵不断供的余量（同日 15:09 实案：十秒级全拒 → 门铃簿过期
+            # → 散场 → 漂口 8791，手机断联）。仅扩内核候客队列：不增线程、
+            # 不占内存（候客记录每条几 KB，线程仍随 accept 逐个开）；分钟级
+            # 真卡死仍要靠根治两刀（散场前先探自己健康口、慢客户端写超时，
+            # 总纲在案）。
+            request_queue_size = 128
             def handle_error(self, request, client_address):
                 exc = sys.exc_info()[1]
                 if isinstance(exc, (ConnectionError, TimeoutError)):
@@ -3966,13 +4679,15 @@ class _HubHandler(BaseHTTPRequestHandler):
         pass
 
     # ── 基础 ──
-    def _cors(self):
+    def _cors(self, cache: str = 'no-store'):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
-        # 页面与 API 一律禁缓存：投影是实况，浏览器缓存会把旧页面/旧清单
-        # 钉在屏上（2026-09-19 实锤：用户刷新仍见旧下拉）。
-        self.send_header('Cache-Control', 'no-store')
+        # 页面与 API 缺省一律禁缓存：投影是实况，浏览器缓存会把旧页面/旧清单
+        # 钉在屏上（2026-09-19 实锤：用户刷新仍见旧下拉）。唯一的例外走参数：
+        # 页面资产伺服（_send_asset）传 no-cache——存而必验的协商缓存；实况
+        # 面（快照/清单/命令应答）保持缺省 no-store 不动。
+        self.send_header('Cache-Control', cache)
 
     def _json(self, code: int, obj, content_type='application/json; charset=utf-8'):
         body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
@@ -4019,13 +4734,27 @@ class _HubHandler(BaseHTTPRequestHandler):
                 return
             if path == '/api/human-input':
                 # 投影页人类席交卷（REST 面；页面本体走 WS ctrl:human-input 同源，
-                # 这里给程序化调用/selftest 用）。校验+寄信全在 hub.human_input。
+                # 这里给程序化调用/selftest 用）。校验+寄信全在 hub.human_input；
+                # device_id 带了才过交卷闸（程序化/老调用方不带不拦）。
                 ln = int(self.headers.get('Content-Length') or 0)
                 body = self.rfile.read(ln) if ln else b'{}'
                 req = json.loads(body.decode('utf-8'))
                 code, out = hub.human_input(req.get('wait_key'), req.get('text'),
-                                            req.get('variables'))
+                                            req.get('variables'),
+                                            actor=req.get('actor'),
+                                            device_id=req.get('device_id'))
                 self._json(code, out)
+                return
+            if path == '/api/user-login':
+                # 设备登记（2026-10-11 刀F）：投影页登录门放行那拍与每次开机
+                # 上报——{device_id, user_id, name?}，落 logins.json（登录要有
+                # 实体：交卷/认领按「设备的登记 user」对号，不是席位主人拒收）。
+                ln = int(self.headers.get('Content-Length') or 0)
+                body = self.rfile.read(ln) if ln else b'{}'
+                req = json.loads(body.decode('utf-8'))
+                out = hub.user_login(req.get('device_id'), req.get('user_id'),
+                                     str(req.get('name') or ''))
+                self._json(200 if out.get('ok') else 400, out)
                 return
             if path == '/sessions/announce':
                 # 宿主上报 FEMO 会话名册（2026-09-21 主会话面板）：
@@ -4056,6 +4785,69 @@ class _HubHandler(BaseHTTPRequestHandler):
                                               req.get('soul'))
                 self._json(200 if out.get('ok') else 409, out)
                 return
+            if path == '/sessions/actor-preference':
+                # 演员绑定账（actor↔会话/人类，2026-10-10）：{host, sid, actor|null,
+                # type?('ai'|'human'), user_id?}——提名/退票。actor 恒带 @ 全名。
+                ln = int(self.headers.get('Content-Length') or 0)
+                body = self.rfile.read(ln) if ln else b'{}'
+                req = json.loads(body.decode('utf-8'))
+                # 认领闸（2026-10-11 刀F）：human 型绑定=「这个角色归这个 user」，
+                # 投影页带了 device_id 就对号——登记 user 必须就是被绑的 user，
+                # 否则认领能把别人的角色写进账（比替人交卷更毒，账会被污染）。
+                # 不带 device_id 的调用方（web 侧栏/程序化）不拦，行为不变。
+                if str(req.get('type') or '') == 'human' \
+                        and str(req.get('device_id') or '').strip():
+                    _reg = hub.device_user_of(req.get('device_id'))
+                    _claim_uid = str(req.get('user_id') or '').strip()
+                    if not _reg or _reg != _claim_uid:
+                        self._json(403, {'ok': False, 'error':
+                                         f'这台设备登录的是 {_reg or "（未登记）"}，'
+                                         f'不能替 {_claim_uid} 认领角色'})
+                        return
+                    # 抢绑闸（2026-10-11 双user 刀I，用户拍板「有别人绑定过的
+                    # actor 应显示（已被别人绑定）」）：已被别人绑定的角色不许
+                    # 抢——页面下拉把那几条置灰，这里是页面外/竞态的那道实闸
+                    # （抢绑=污染演员账与定格账，比认领错更毒）。自己已绑的
+                    # 照常放行（改绑=再认领一次，同一 user 恒一格）。不带设备
+                    # 号的老调用方不拦（既有口径，web 侧栏/程序化零回归）。
+                    _actor = str(req.get('actor') or '').strip()
+                    if _actor:
+                        _cur = hub.actor_preferences_view().get('bindings', {}).get(_actor)
+                        if isinstance(_cur, dict):
+                            if str(_cur.get('type') or '') == 'human':
+                                _mine = str(_cur.get('user_id') or '') == _claim_uid
+                                _who = str(_cur.get('user_id') or '未记录')
+                            else:
+                                _mine = False
+                                _who = ('宿主会话 ' + str(_cur.get('host') or '')).strip() \
+                                    if _cur.get('host') else '未定性提名'
+                            if not _mine:
+                                self._json(409, {'ok': False, 'error':
+                                                 f'{_actor} 已被别人绑定'
+                                                 f'（{_who}），不能认领'})
+                                return
+                out = hub.actor_preference_set(req.get('host'), req.get('sid'),
+                                               req.get('actor'),
+                                               str(req.get('type') or ''),
+                                               str(req.get('user_id') or ''))
+                if out.get('ok') and str(req.get('type') or '') == 'human':
+                    # 认领即刻生效（2026-10-11 双user 刀E）：human 绑定写入后
+                    # ①对在册等待席的场补定格（actor_job_snapshot 只补空位——
+                    # 演出中已定格的条目不受扰，拍板原样）；②现席重标 user 并
+                    # 重播等待态——认领的席位当场亮灯。主写账已成功，伴生动作
+                    # 失败不挡回执，stderr 留痕。
+                    try:
+                        _jobs = {s.get('job_id') for s in hub.current_waiting()
+                                 if isinstance(s, dict) and s.get('job_id') is not None}
+                        for _j in _jobs:
+                            hub.actor_job_snapshot(_j)
+                        _n = hub.refresh_waiting_users()
+                        if _n:
+                            sys.stderr.write(f"[hub] 认领生效：{_n} 席重标 user\n")
+                    except Exception as _exc:
+                        sys.stderr.write(f"[hub] 认领伴生刷新失败（写账已成功）: {_exc}\n")
+                self._json(200 if out.get('ok') else 409, out)
+                return
             if path == '/cast':
                 # Job 选角账：{job_id, soul, sid, host?}=登记一条；
                 # {job_id, subkind:"snapshot"}=开演定格（偏好账誊写）
@@ -4068,6 +4860,9 @@ class _HubHandler(BaseHTTPRequestHandler):
                     return
                 if str(req.get('subkind') or '') == 'snapshot':
                     out = hub.cast_job_snapshot(job_id)
+                elif str(req.get('subkind') or '') == 'actor-snapshot':
+                    # 演员账开演定格（2026-10-10）：与 cast snapshot 同拍
+                    out = hub.actor_job_snapshot(job_id)
                 else:
                     out = hub.cast_entry_put(job_id, req.get('soul'),
                                              req.get('sid'), req.get('host'))
@@ -4087,7 +4882,8 @@ class _HubHandler(BaseHTTPRequestHandler):
                                      'host': hub.register_host(req.get('name'),
                                                                req.get('god_window'))})
                 elif kind == 'cast':
-                    hub.set_cast(req.get('job_id'), req.get('actors'))
+                    hub.set_cast(req.get('job_id'), req.get('actors'),
+                                 req.get('humans'))
                     self._json(200, {'ok': True})
                 elif kind == 'display':
                     hub.remember_display(req.get('job_id'), req.get('name'),
@@ -4187,6 +4983,10 @@ class _HubHandler(BaseHTTPRequestHandler):
                 # 只认在线宿主里的最新提名（在线判据=门铃簿，见视图 docstring）
                 self._json(200, hub.cast_preferences_view(
                     str((q.get('scope') or ['all'])[0])))
+            elif path == '/sessions/actor-preferences':
+                # 演员绑定账视图（2026-10-10）：{bindings: {actor: {sid, host,
+                # type?, user_id?}}, hosts}
+                self._json(200, hub.actor_preferences_view())
             elif path == '/cast':
                 # Job 选角账（?job=N；缺 job=400——选角账没有「最新场」缺省语义，
                 # 消费方明确知道自己在看哪场戏）
@@ -4195,6 +4995,14 @@ class _HubHandler(BaseHTTPRequestHandler):
                     self._json(400, {'error': 'job query param required'})
                 else:
                     self._json(200, hub.cast_job(job))
+            elif path == '/cast-actor':
+                # Job 演员定格账（?job=N；2026-10-10）：桥产信改寄双读的
+                # 「演员账优先」侧、web 席位解析双读，都读这份开演定格账。
+                job = self._qjob(q)
+                if job is None:
+                    self._json(400, {'error': 'job query param required'})
+                else:
+                    self._json(200, hub.actor_job_view(job))
             elif path == '/owner':
                 # 本场主会话信任账（hub 唯一化 2026-09-25）：复用模式的桥喂行前
                 # 查这个（=进程内的 has_owner 任意格判据），漏登记走 /hub-register 补
@@ -4211,13 +5019,29 @@ class _HubHandler(BaseHTTPRequestHandler):
             elif path == '/chronica/view':
                 # 整场快照：session=台账号（必填）。轮询增量用 after=next+1，
                 # next 是跨 job 的累计偏移（“j<job>:<n>” 字符串）。
+                # win=窗口化单侧预算字节（2026-10-12）：缺省=全量零回归。
                 sid = (q.get('session') or [None])[0]
                 if sid is None:
                     self._json(400, {'error': 'session query param required'})
                 else:
                     self._json(200, hub.snapshot_chronica(
                         sid, (q.get('view') or ['god'])[0],
-                        int((q.get('after') or ['0'])[0])))
+                        int((q.get('after') or ['0'])[0]),
+                        _query_win(q)))
+            elif path == '/chronica/range':
+                # 整场窗口展开（2026-10-12）：页面省略号两侧的钮按「位置」要
+                # 中间的一段（多本 job 拼接行号撞号，对账只能按位置），与
+                # snapshot_chronica(win) 同源同滤。dir/head_end/tail_start/win。
+                sid = (q.get('session') or [None])[0]
+                if sid is None:
+                    self._json(400, {'error': 'session query param required'})
+                else:
+                    self._json(200, hub.chronica_range(
+                        sid, (q.get('view') or ['god'])[0],
+                        str((q.get('dir') or ['dn'])[0]),
+                        (q.get('head_end') or [None])[0],
+                        (q.get('tail_start') or [None])[0],
+                        _query_win(q)))
             elif path == '/views':
                 self._json(200, hub.views(self._qjob(q)))
             elif path == '/view':
@@ -4268,6 +5092,59 @@ class _HubHandler(BaseHTTPRequestHandler):
         v = (q.get('job') or [None])[0]
         return int(v) if v is not None else None
 
+    # ── 页面资产出门（2026-10-12 手机慢链路三刀）────────────────────────
+    # 手机经 tailscale 中继开投影页：高延迟、窄带宽的烂链路。页面资产（页面
+    # 壳 /pc 白名单件/共享规范件）在这一道门统一做两件事：
+    # ① gzip——按 Accept-Encoding 压缩出门（全页约 260KB→约 100KB）；
+    # ② 协商缓存——09-19 的「一刀切 no-store」在资产面换成 no-cache+ETag：
+    #    浏览器每次刷新仍必问一轮，文件没变回 304、一个字节不重传。「改件
+    #    刷新即生效」的语义原样保住（no-cache=存而必验，09-19「缓存把旧页
+    #    钉在屏上」的病根不复发生）；快照/清单等实况 JSON 保持 no-store 缺省。
+    # 同一文件的 gzip 表示与明文表示各发各的 ETag（gz 变体加 W/ 弱化与 -gz
+    # 尾缀）并配 Vary: Accept-Encoding——换编码的客户端对不上号，拿整包
+    # 200，绝不会把 A 表示当 B 表示用。
+    def _etag_of(self, data: bytes) -> str:
+        return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+
+    def _send_asset(self, data: bytes, ctype: str):
+        """页面资产统一出门：ETag 协商缓存 + gzip。304 分支零正文；只在类型
+        是文本（html/css/js/json 族）时启用，二进制不经这里。"""
+        compressible = ctype.startswith('text/') or 'javascript' in ctype \
+            or 'json' in ctype
+        if not compressible:
+            self.send_response(200)
+            self._cors()
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        etag = self._etag_of(data)
+        etag_out = etag
+        body = data
+        if 'gzip' in (self.headers.get('Accept-Encoding') or '').lower() \
+                and len(data) > 512:      # 太小压不出油水，别白吃 CPU
+            body = gzip.compress(data, 6)
+            etag_out = 'W/' + etag[:-1] + '-gz"'
+        inm = (self.headers.get('If-None-Match') or '').strip()
+        if inm == '*' or (inm and etag_out in inm):
+            self.send_response(304)
+            self._cors(cache='no-cache')
+            self.send_header('ETag', etag_out)
+            self.send_header('Vary', 'Accept-Encoding')
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors(cache='no-cache')
+        self.send_header('Content-Type', ctype)
+        self.send_header('ETag', etag_out)
+        self.send_header('Vary', 'Accept-Encoding')
+        if body is not data:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _page(self):
         try:
             with open(PAGE_FILE, 'rb') as f:
@@ -4277,18 +5154,22 @@ class _HubHandler(BaseHTTPRequestHandler):
             code = 404
         else:
             code = 200
-        self.send_response(code)
-        self._cors()
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        if code != 200:
+            self.send_response(code)
+            self._cors()
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self._send_asset(data, 'text/html; charset=utf-8')
 
     def _pc_file(self, name: str):
         """投影页资产伺候（2026-09-26 拆分）：白名单文件从 projectionCenter/ 读，
-        按扩展名给类型；no-store 由 _cors 统一覆盖（改件刷新即生效）。只服务
-        白名单登记过的名字，缺文件回干净 404 JSON、绝不兜底回 HTML——浏览器对
-        module 强制 MIME 检查，回 HTML 的症状是整页黑加一行报错、服务端零痕迹。"""
+        按扩展名给类型；缓存与压缩走 _send_asset（2026-10-12：no-cache+ETag+gzip
+        ——改件刷新即生效语义不变，重复访问不重传）。只服务白名单登记过的名字，
+        缺文件回干净 404 JSON、绝不兜底回 HTML——浏览器对 module 强制 MIME 检查，
+        回 HTML 的症状是整页黑加一行报错、服务端零痕迹。"""
         ctype = _PC_TYPES.get(os.path.splitext(name)[1])
         try:
             with open(os.path.join(PC_DIR, name), 'rb') as f:
@@ -4296,18 +5177,13 @@ class _HubHandler(BaseHTTPRequestHandler):
         except OSError:
             self._json(404, {'error': 'projectionCenter/' + name + ' not found'})
             return
-        self.send_response(200)
-        self._cors()
-        self.send_header('Content-Type', ctype or 'application/octet-stream')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_asset(data, ctype or 'application/octet-stream')
 
     def _host_module(self):
         """共享规范件伺候（2026-09-24）：femo2host/host/hub-render-core.mjs——
         投影页经 <script type=module> 引用的端上 UI 规范/解释层（输入席可见性
         §5.3/场次 meta 词表/工具槽配对；呈现留在端）。与页面同源（本文件同目录
-        的 host/ 子目录）；no-store：改件 Ctrl+F5 即生效，不强缓存。"""
+        的 host/ 子目录）；缓存与压缩同 _pc_file（2026-10-12 协商缓存）。"""
         try:
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    'host', 'hub-render-core.mjs'), 'rb') as f:
@@ -4315,13 +5191,7 @@ class _HubHandler(BaseHTTPRequestHandler):
         except OSError:
             self._json(404, {'error': 'hub-render-core.mjs not found'})
             return
-        self.send_response(200)
-        self._cors()
-        self.send_header('Content-Type', 'text/javascript; charset=utf-8')
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        self.wfile.write(data)
+        self._send_asset(data, 'text/javascript; charset=utf-8')
 
     def _favicon(self):
         try:
@@ -4369,14 +5239,28 @@ class _HubHandler(BaseHTTPRequestHandler):
         wparam = (q.get('win') or [''])[0]
         if str(wparam).isdigit():
             sub.win = max(64 * 1024, int(wparam))
+        # 连接身份首签（2026-10-11 刀G user 透镜）：?u= 页面自报登录 user——
+        # 必须随线自带，user-login 帧赶不上握手即推的首屏快照（行透镜会把
+        # 别人的等待段漏进首屏）。页面自报与交卷闸同语义（登记制防无意串线
+        # 不防冒充）；不带=无身份连接，透镜豁免全可见。
+        sub.user = str((q.get('u') or [''])[0]).strip()
+        # 自管 boot（2026-10-12 加载顺序拍板「先加载 job 和视角菜单，再去加载
+        # 对话记录」）：页面带 ?defer=1 表示自己驱动启动顺序——先 ctrl:jobs
+        # （应答顺带要 views）后 ctrl:view（快照），清单帧小、先到先画，快照
+        # 帧无论多大都排后面。投影页连接串已带；不带的连接（dsh 投影窗/老
+        # 页面/自检探针）握手即推快照，零回归。自管连接的裸 god 升级挪到
+        # ctrl:view 那（_resolve_god_sub 同源，回显 view-echo 校正），行不丢：
+        # sub 入册后直播帧照收，快照整屏替换本来就是幂等收编。
+        defer_boot = str((q.get('defer') or [''])[0]) == '1'
         # god 族统一解析（2026-09-22「刷新即假上帝视角」根治）：**裸 god 也升级**
         # ——有会话账本时刷新首帧直接读到「戏外+织入」的真上帝视角；升级返回
         # 规范 id（god:<host>）记在 echo_view，快照后回显给页面校正。
         with hub._lock:
-            sub.echo_view = hub._resolve_god_sub(str(vparam), sub)
-            # 快照与入册同一临界区：分离的话，中间一拍 feed 行两边都不沾
-            # （不在快照里、也没广播到未入册的它）——演出中刷新页面即丢行
-            self._push_snapshot(hub, sub, int((q.get('after') or ['0'])[0]))
+            if not defer_boot:
+                sub.echo_view = hub._resolve_god_sub(str(vparam), sub)
+                # 快照与入册同一临界区：分离的话，中间一拍 feed 行两边都不沾
+                # （不在快照里、也没广播到未入册的它）——演出中刷新页面即丢行
+                self._push_snapshot(hub, sub, int((q.get('after') or ['0'])[0]))
             hub._subs.add(sub)
 
         writer = threading.Thread(target=_ws_writer, args=(ws, sub), daemon=True)
@@ -4504,9 +5388,14 @@ class _HubHandler(BaseHTTPRequestHandler):
             # 行号要中间的一段，头/尾各按本连接预算切块（跨线行整行带
             # 走），met=中间已取空（页面据此摘省略号）。tok 原样回显：
             # 页面按快照序号对号入座，换场后的迟到处帧对不上号就安静作废。
+            # win=本请求预算覆写（2026-10-12 第二刀，见 range_rows）：
+            # 首屏预算压小了连接，展开钮按请求带回 1MB 单侧形态。
+            _wov = msg.get('win')
+            _wbudget = max(64 * 1024, int(_wov)) \
+                if isinstance(_wov, int) and _wov >= 64 * 1024 else None
             out = hub.range_rows(sub, str(msg.get('dir') or 'dn'),
                                  msg.get('head_end'), msg.get('tail_start'),
-                                 job=msg.get('job'))
+                                 job=msg.get('job'), budget=_wbudget)
             try:
                 sub.q.put_nowait(json.dumps(
                     {'ctrl': 'rows-range', 'tok': msg.get('tok'), **out},
@@ -4516,14 +5405,37 @@ class _HubHandler(BaseHTTPRequestHandler):
         elif isinstance(msg, dict) and msg.get('ctrl') == 'human-input':
             # 投影页人类席交卷（WS 单通道：file:// 直开的页面 fetch 全废，
             # 与 jobs/views 同理——页面从任何地方打开都完整可用）。
+            sys.stderr.write('[ws] human-input 帧到达 wait_key=%s user=%s\n'   # 2026-10-14 诊断留痕
+                             % (msg.get('wait_key'), getattr(sub, 'user', '')))
             code, out = hub.human_input(msg.get('wait_key'), msg.get('text'),
-                                        msg.get('variables'))
+                                        msg.get('variables'),
+                                        actor=msg.get('actor'),
+                                        device_id=msg.get('device_id'))
             try:
                 sub.q.put_nowait(json.dumps(
                     {'ctrl': 'human-input-result', 'code': code, **out},
                     ensure_ascii=False))
             except queue.Full:
                 pass
+        elif isinstance(msg, dict) and msg.get('ctrl') == 'user-login':
+            # 设备登记随线上报（2026-10-11 刀F）：登录门放行后与每次（重）连各报
+            # 一次——last_seen 随重连新鲜，hub 重启后账本由设备重连自动续上。
+            # 静默受理不回执：登记失败在交卷/认领闸那一拍才响亮（指路重新登录）。
+            hub.user_login(msg.get('device_id'), msg.get('user_id'),
+                           str(msg.get('name') or ''))
+            # 连接身份改签（2026-10-11 刀G user 透镜）：首签随 ?u=（握手即推的
+            # 快照赶不上帧）；本帧是「设置本机身份」保存后的重报——user 变了就
+            # 改签并整屏重同步（等待帧+快照重推，行透镜的可见集合随身份变，
+            # 别人的等待段该出现/消失都这一拍到位）。
+            _nu = str(msg.get('user_id') or '').strip()
+            if _nu and _nu != sub.user:
+                sub.user = _nu
+                with hub._lock:
+                    try:
+                        sub.q.put_nowait(hub._waiting_frame_for(sub))
+                    except queue.Full:
+                        pass
+                    self._push_snapshot(hub, sub, 0)
         elif isinstance(msg, dict) and msg.get('ctrl') == 'prints':
             # print 旁路回放（2026-09-19）：{'ctrl':'prints','limit':n} → 历史
             try:
@@ -4632,7 +5544,8 @@ class _HubHandler(BaseHTTPRequestHandler):
             except queue.Full:
                 pass   # 满队列=这条连接已在断开流程，快照随重连再来
             return
-        snap = hub.snapshot(sub.job_id, sub.view, after, sub.win)
+        snap = hub.snapshot(sub.job_id, sub.view, after, sub.win,
+                            viewer_user=sub.user)
         # 快照捎带正在打字的块（按同视角过滤）：换视角/断线重连即刻接上，
         # 不丢半截话（2026-09-19 用户拍板「读现有的记录，流式接上」）。
         live = hub.live_blocks(snap['job'], sub.view) if snap['job'] is not None else []
@@ -4642,7 +5555,10 @@ class _HubHandler(BaseHTTPRequestHandler):
                  'view': snap['view'], 'next': snap['next'], 'rows': snap['rows'],
                  'elided': snap.get('elided'),
                  'hosts': snap.get('hosts') or [],
-                 'waiting': hub.current_waiting(),
+                 # 等待席按本订阅透镜滤（刀G）：主分支服务 stage/actor/裸 god——
+                 # 裸 god 在 _waiting_for_sub 内豁免全见；stage/actor 只见自己的
+                 # +可认领的。god:<host> 三分支不走这里（上帝全见照旧）。
+                 'waiting': hub._waiting_for_sub(sub),
                  'live': live}, ensure_ascii=False))
         except queue.Full:
             pass   # 满队列=这条连接已在断开流程，快照随重连再来
@@ -5095,13 +6011,12 @@ class EventProjector:
             scope = d.get('scope') if isinstance(d.get('scope'), list) else []
             prompt = str(d.get('prompt') or '').strip()
             node = d.get('node_name')
-            # 人类节点 showprompt（演出提示）与 prompt（本节点指令）同段各一个槽
+            # 人类节点 showprompt（演出提示）与 prompt（本节点指令）随等待席下发
             # （2026-09-19 用户拍板「来的什么写什么」：prompt 槽存引擎原始字段；
-            # 「等待你的回应：」这类包装话是显示层的活，不再合成进数据——没出现
-            # 就不写这一行，等待状态由段行的 open 表达）。
+            # 「等待你的回应：」这类包装话是显示层的活，不合成进数据）。
             sp = d.get('showprompt')
             sp_text = _strip_quotes(sp) if isinstance(sp, str) and sp.strip() else ''
-            held = self.node_pending.pop(node, None)   # 早到的同题若在，随段不丢
+            held = self.node_pending.pop(node, None)   # 早到的同题若在，随席不丢
             # 执行者名：引擎报的 actor_name 是权威（2026-09-19 修「人类节点块头写成
             # 别人」——它此前只把执行者并进 scope 快照且排序，位置无意义，投影侧拿
             # 首元素当发言人，`scope: all` 就瞎指排序第一的人）。真报不出来（老引擎）
@@ -5110,8 +6025,23 @@ class EventProjector:
             if not actor and len(scope) == 1:
                 actor = str(scope[0])
             if wk:
+                # 【2026-10-12 裁决：等待=席位不是段】本拍不再开段行——演出提示与
+                # 指令挂到等待席位上随等待帧下发（输入卡=页面按席位直画，每人只见
+                # 自己的输入框）；段留给「人真正交了卷」那一刻整段成型，新段按
+                # scope 透视自然上墙，行透镜退役。
+                _seat_items = []
+                _seen_texts = set()
+                for _it in ((held or {}).get('items') or []):
+                    _t = str(_it.get('text') or '')
+                    if _t and _t not in _seen_texts:
+                        _seen_texts.add(_t)
+                        _seat_items.append(_it)
+                if sp_text and sp_text not in _seen_texts:
+                    _seat_items.append({'kind': 'showprompt', 'text': sp_text})
+                if prompt:
+                    _seat_items.append({'kind': 'prompt', 'text': prompt})
                 self.briefs[wk] = {'actor': actor, 'targets': scope,
-                                   'node': node}   # 人类席位簿
+                                   'node': node, 'head_items': _seat_items}
                 # 人类等待镜像（2026-09-20 投影页人类输入）：引擎这一拍起，人类
                 # 席位开麦——有 wait_key 才可交卷，无键的罕见形态不进镜像。
                 # out_vars（2026-09-24）：节点声明的 out 变量名随等待态下发，
@@ -5128,35 +6058,12 @@ class EventProjector:
                     'out_vars': [str(x) for x in _ov if isinstance(x, str)]
                                 if isinstance(_ov, list) else [],
                     'views': self._waiting_views(actor, scope),
+                    # 演出提示/指令槽（2026-10-12）：随等待帧走，交卷段照抄
+                    'head_items': _seat_items,
                 })
-            seg = self._seg_key(d)
-            if seg:
-                # 【开块】等待人类这一刻就建块（wait_key 唯一归属）：席位名开块即有
-                # （引擎报的执行者名），showprompt 旁白 + 等待提示两拍都填进这块。
-                prompt_items = [{'kind': it.get('kind') or 'showprompt', 'text': it['text']}
-                                for it in ((held or {}).get('items') or [])]
-                if sp_text and sp_text not in [it.get('text') for it in prompt_items]:
-                    prompt_items.append({'kind': 'showprompt', 'text': sp_text})
-                # 同 AI 节点：showprompt 演出提示 + prompt 指令都进**同一个容器**
-                # （2026-09-19 用户拍板：showprompt 不能与所在节点的内容分开）。
-                # 顺序：头部槽序（showprompt→prompt→名字）归 hub 定，这里按到货塞。
-                if prompt_items and wk:
-                    self.prompted.add(wk)
-                open_items = list(prompt_items)
-                if prompt:
-                    open_items.append({'kind': 'prompt', 'text': prompt})
-                rows.extend(self._seg_open(d, actor=actor, items=open_items, role='human'))
-            elif wk:
-                if held is not None and not sp_text and held.get('items'):
-                    slot = self.pending.setdefault(
-                        wk, {'targets': held.get('targets'), 'items': []})
-                    slot['items'][:0] = held['items']
-                if sp_text:
-                    self._hold(wk, None, sp_text, scope)
-                if prompt:
-                    self._hold(wk, None, prompt, scope, kind='prompt')
-            else:
-                # 无 wait_key（罕见）：退回节点名下缓冲，总比丢强
+            # 交卷前的提问不再扣 pending（提示已随席位下发）；无 wait_key 的
+            # 罕见形态退回节点名下缓冲，总比丢强。
+            if not wk and (sp_text or prompt):
                 if sp_text:
                     self._hold(None, node, sp_text, scope)
                 if prompt:
@@ -5222,9 +6129,12 @@ class EventProjector:
 
     def on_post_speech(self, args):
         """post_speech 交卷 → 本节点段的收尾批次（items=逐步(cot→发言→工具→结果) + 台词）。
-        新路：段已在 node_start 开好（turn_id 归属），这里只把内容填进去并收口；
+        新路：段已在 ai_request 开好（turn_id 归属），这里只把内容填进去并收口；
         老路（引擎没给 turn_id）：整段一次成行，items=[showprompt?, 反馈…, 上述]。
-        角色显示名/scope 从 ai_request 登记的 wait_key 簿反查，查不到回落 soul。"""
+        角色显示名/scope 从 ai_request 登记的 wait_key 簿反查，查不到回落 soul。
+        人类席（soul='human'/@名）走整段成型（2026-10-12 换轴：等待段已退役，
+        与 on_human_input 同构——提示/指令=席位簿头槽，台词收尾；极端时序下
+        段已在则照旧填进那段收口）。"""
         text = str(args.get('payload') or '')
         if not text:
             body = args.get('body') if isinstance(args.get('body'), dict) else {}
@@ -5241,6 +6151,27 @@ class EventProjector:
         brief = self.briefs.get(wk, {})
         actor = brief.get('actor') or str(args.get('soul', '') or '')
         seg = self._seg_of_wk(wk)
+        _soul = str(args.get('soul') or '')
+        if not seg and (_soul == 'human' or _soul.startswith('@')):
+            # 人类席交卷（2026-10-12 换轴）：整段一次成型，同 on_human_input。
+            targets = brief.get('targets') or []
+            _actor = brief.get('actor') or (targets[0] if targets else '用户')
+            # 头槽只收 showprompt 不收 prompt（2026-10-13，同 on_human_input：
+            # 指令题住在等待席位，交卷段装它只会闪现一轮就被策略扣下）。
+            _items = [it for it in (brief.get('head_items') or [])
+                      if str(it.get('kind') or '') != 'prompt']
+            _items.extend(self._pop_retry_items(wk))
+            _items.append({'kind': 'say', 'text': text})
+            if wk:
+                self.served.add(wk)
+            _d = {'wait_key': wk, 'node': brief.get('node'), 'scope': targets}
+            rows = self._seg_open(_d, actor=_actor, items=_items, role='human')
+            if not rows:
+                rows = [self._section(_actor, _items, wk, 'human',
+                                      targets=targets or None, node=brief.get('node'))]
+            else:
+                rows.extend(self._seg_fill(rows[0]['seg'], [], close=True))
+            return rows
         prompt_items = [] if seg else self._pop_prompt_item(wk)   # 提问 → 容器之前独立成行
         items = list(prompt_items)
         if not seg:
@@ -5290,8 +6221,11 @@ class EventProjector:
         return rows
 
     def on_human_input(self, args):
-        """human_input 交卷 → 本节点段的收尾（新路：台词填进已开的块并收口；
-        老路：一个段落行，items=[扣住的提问?, 人类台词]）。"""
+        """human_input 交卷 → 人类段一次成型（2026-10-12 裁决：等待=席位不是段，
+        人类段在人交卷这一拍才立——showprompt 演出提示 + prompt 指令 + 台词同容器
+        一次开段收口；交卷前的提示与输入框全在等待席位上，页面按席位直画）。
+        旧路兼容（世代键修正等极端时序下段已在）：台词填进已开的块并收口；
+        连 wait_key 都没有的罕见形态退回独立段落行，历史不丢。"""
         body = args.get('body') if isinstance(args.get('body'), dict) else {}
         text = str(body.get('output') or body.get('reply') or body.get('chat_text') or '')
         if not text.strip():
@@ -5299,22 +6233,32 @@ class EventProjector:
         wk = str(args.get('wait_key') or '')
         brief = self.briefs.get(wk, {})
         targets = brief.get('targets') or []
-        actor = targets[0] if targets else '用户'
+        actor = brief.get('actor') or (targets[0] if targets else '用户')
         seg = self._seg_of_wk(wk)
         if seg:
             if wk:
                 self.served.add(wk)
             return self._seg_fill(seg, [{'kind': 'say', 'text': text}], close=True)
-        items = self._pop_prompt_item(wk)
-        prompt_items = list(items)                 # 提问 → 容器之前独立成行
+        # 头槽只收 showprompt（2026-10-13 用户拍板「直接发第二帧就好了」）：
+        # 等待=席位不是段之后，指令题只住在等待席上（§5.3 head_items，输入卡
+        # 按席位直画）；交卷段再抄一份 prompt=闪现一轮就被策略扣下的幽灵槽
+        # （交卷半拍席位仍在册、human_done 晚半拍——页面「先显示后隐藏」的
+        # 根源）。段里不装，落账即终态；指令原文仍在席位镜像/等待帧，引擎侧
+        # 上下文不受影响。showprompt 是公开演出提示（不受策略管），照收。
+        items = [it for it in (brief.get('head_items') or [])
+                 if str(it.get('kind') or '') != 'prompt']
         items.extend(self._pop_retry_items(wk))   # 人类重试反馈（你的输入未被接受…）随段
         items.append({'kind': 'say', 'text': text})
         if wk:
             self.served.add(wk)
-        rows = self._prompt_rows(prompt_items, targets=targets or None,
-                                 node=brief.get('node'))
-        rows.append(self._section(actor, items, wk, 'human',
-                                  targets=targets or None, node=brief.get('node')))
+        rows = self._seg_open({'wait_key': wk, 'node': brief.get('node'),
+                               'scope': targets},
+                              actor=actor, items=items, role='human')
+        if not rows:
+            rows = [self._section(actor, items, wk, 'human',
+                                  targets=targets or None, node=brief.get('node'))]
+        else:
+            rows.extend(self._seg_fill(rows[0]['seg'], [], close=True))
         return rows
 
     def on_actor_failed(self, args):
@@ -5414,9 +6358,11 @@ def resolve_port(host='127.0.0.1') -> int:
       · 垂死前任（connect 得上却不应答 /health）——上一任正在退场路上、
         还握着监听套接字：等它交出端口再原地接班（实案 17:48 重生即此画像：
         探测当时立即跳到 8791，前任一死账被抢写，hub 从此漂走、手机 502）；
-        等待窗口同孪生宽限（FEMO_DAEMON_TWIN_SETTLE_SEC，缺省 10s），等不来
-        才让路——出生多花十秒，换常规退场竞速下端口不漂（前任挂死超过窗口
-        的极端场合，本代仍会让路，下一代重生自然归位）；
+        等待窗口同孪生宽限（FEMO_DAEMON_TWIN_SETTLE_SEC，缺省 30s——2026-10-12
+        由 10s 加长：在任引擎冷启动答 /health 要 4~8s 甚至更久，10s 耗尽让
+        新生儿漂去 8791 孪生互踩，用户拍板加长）；等不来才让路——出生多花
+        三十秒，换常规退场竞速下端口不漂（前任挂死超过窗口的极端场合，本代
+        仍会让路，下一代重生自然归位）；
       · 没活口但裸 bind 仍被拒——TIME_WAIT 类残留挡门（部分 Windows 构建
         会，本开发机实测不会）：带真服务同款 SO_REUSEADDR 复用（真服务的
         ThreadingHTTPServer 自带 allow_reuse_address，这种口本来就绑得住；
@@ -5428,7 +6374,13 @@ def resolve_port(host='127.0.0.1') -> int:
     bind 必成、返回 0，真服务绑 0 拿临时口——测试沙盒与自检全靠这条。"""
     env = os.environ.get('FEMO_PROJECTION_PORT', '')
     base = int(env) if env.isdigit() else 8790
-    settle = float(os.environ.get('FEMO_DAEMON_TWIN_SETTLE_SEC') or 10)
+    # 孪生宽限缺省 30s（2026-10-12 由 10s 加长，用户拍板「把孪生窗口搞长一点」）：
+    # 当天实案——在任引擎冷启动（首拍清单重建+机器级文件锁）答 /health 要 4~8s
+    # 甚至更久，10s 窗口耗尽 → 新生儿漂去 8791 → 孪生互踩门铃 → 在任者空簿散场。
+    # 30s 只发生在「本家口有人收 connect 却不应答」这一种场合（真死=connect 拒绝
+    # 走 immediate bind，不受影响），多等 20s 换新生儿大概率等到在任者缓过来、
+    # 由孪生裁决让贤自退，端口不漂。
+    settle = float(os.environ.get('FEMO_DAEMON_TWIN_SETTLE_SEC') or 30)
     for p in range(base, base + 20):
         if _port_live_listener(host, p):
             if p != base or _hub_health_answers(host, p):
@@ -5684,12 +6636,12 @@ class HubClient:
             return
         self._hub.set_owner(job_id, owner_sid, host=host)
 
-    def set_cast(self, job_id, actors) -> None:
+    def set_cast(self, job_id, actors, humans=None) -> None:
         if self._remote:
             self._post('/hub-register', {'kind': 'cast', 'job_id': job_id,
-                                         'actors': actors})
+                                         'actors': actors, 'humans': humans})
             return
-        self._hub.set_cast(job_id, actors)
+        self._hub.set_cast(job_id, actors, humans)
 
     def cast_job(self, job_id) -> dict:
         """Job 选角账读取（多宿主派工：桥产信前查绑定归属，外宿主留柜自取）。"""
@@ -5699,6 +6651,28 @@ class HubClient:
             except Exception:
                 return {'ok': False, 'cast': {}}
         return self._hub.cast_job(job_id)
+
+    def actor_job_view(self, job_id) -> dict:
+        """Job 演员定格账读取（2026-10-10）：桥产信改寄双读的「演员账优先」侧。
+        键=@actor 全名（@ 纪律照抄），值={sid, host}。读不到（旧 hub）=空账，
+        调用方回落 cast 老路。"""
+        if self._remote:
+            try:
+                return self._get('/cast-actor?job=%d' % int(job_id))
+            except Exception:
+                return {'ok': False, 'cast': {}}
+        return self._hub.actor_job_view(job_id)
+
+    def actor_job_snapshot(self, job_id) -> dict:
+        """开演定格（2026-10-10 用户拍板「演出中演员不许改绑，改绑下次生效」）：
+        演员偏好账选举誊写进定格账，与 cast_job_snapshot 同拍。"""
+        if self._remote:
+            try:
+                return self._post('/cast-actor-snapshot',
+                                  {'job_id': int(job_id)})
+            except Exception:
+                return {'ok': False, 'count': 0}
+        return self._hub.actor_job_snapshot(job_id)
 
     def remember_display(self, job_id, name, soul=None) -> None:
         if self._remote:
@@ -5723,6 +6697,18 @@ class HubClient:
         """local：注信箱宿主 id。remote：无操作（同上——寄信方是养桥那半边）。"""
         if not self._remote:
             self._hub.set_mailbox_host(host)
+
+    def set_user_writer(self, fn) -> None:
+        """local：注 user 落账口（刀H：登录/改身份写 Chronica users 表）。
+        remote：无操作——本进程这套引擎件写的是本进程的库；远端 hub 一侧
+        由养桥注入自己的。"""
+        if not self._remote:
+            self._hub.set_user_writer(fn)
+
+    def set_user_name_of(self, fn) -> None:
+        """local：注 user 显示名查询口（刀H：人类席括号名）。remote：无操作。"""
+        if not self._remote:
+            self._hub.set_user_name_of(fn)
 
     def set_owner_resolver(self, fn) -> None:
         """local：注信任解析器。remote：无操作——远端 hub 已有养桥的解析器，
@@ -5934,6 +6920,7 @@ def install_stdio_print_bypass(hub: 'ProjectionHub') -> None:
 # ── 自检与单跑 ─────────────────────────────────────────────────────────
 
 def _selftest():
+    import gzip
     import io
     import tempfile
     import urllib.request
@@ -6021,6 +7008,39 @@ def _selftest():
     assert [r['n'] for r in ru['rows']] == [18, 17, 16] and ru['met'] is False, ru
     assert hub2.range_rows(sub9, 'dn', 50, 10)['rows'] == []   # 坏区间：空回不炸
 
+    # 巨行不吞（2026-10-12 第二刀，用户报「切到 300 多条的场还要两三秒」实案：
+    # 2731 场 4 条巨型回合段占 2.1MB，两头一碰就整条吞下，256KB 与 1MB 预算
+    # 送出一字不差的 2.7MB）：单行超预算留在省略段、展开再整条取；最末行永远
+    # 显示（最新进度，巨也得显）；首行永远收（头段锚行）。造 12 小行 + 巨行 +
+    # 12 小行 + 末行巨行（job 91）。
+    hub2.feed(91, [{'op': 'row', 'zone': 'inplay', 'kind': 'say', 'actor': '甲',
+                    'text': 'y' * 20000} for _ in range(12)] +
+                  [{'op': 'row', 'zone': 'inplay', 'kind': 'say', 'actor': '乙',
+                    'text': '巨' * 400000}] +
+                  [{'op': 'row', 'zone': 'inplay', 'kind': 'say', 'actor': '甲',
+                    'text': 'y' * 20000} for _ in range(12)] +
+                  [{'op': 'row', 'zone': 'inplay', 'kind': 'say', 'actor': '乙',
+                    'text': '巨' * 400000}], source='selftest')
+    wsnap91 = hub2.snapshot(91, 'stage', 0, 250 * 1000)
+    el91 = wsnap91['elided']
+    assert el91 and el91['rows'] == 13, el91                 # 中间巨行+12小行进省略段
+    assert [r['n'] for r in wsnap91['rows']] == \
+        list(range(1, 13)) + [26], wsnap91['rows']           # 头 12 小行 + 末行巨行
+    assert el91['head_end'] == 12 and el91['tail_start'] == 26, el91
+    # 展开时巨行整条到货（「消息不要截断」在展开读取里照旧）
+    sub91 = _Sub(91, 'stage')
+    sub91.win = 60 * 1000
+    rdn91 = hub2.range_rows(sub91, 'dn', el91['head_end'], el91['tail_start'])
+    assert [r['n'] for r in rdn91['rows']] == [13] and rdn91['met'] is False, rdn91
+    # 展开预算按请求覆写：连接预算压到 60KB（首屏秒咬），展开钮带 250KB 取回
+    # 整段小行（跨到巨行则整条带走）——缺省仍落连接预算（老页面零回归）
+    rup_small = hub2.range_rows(sub91, 'up', el91['head_end'], el91['tail_start'])
+    assert [r['n'] for r in rup_small['rows']] == [25, 24, 23], rup_small   # 60KB → 3 小行
+    rup_big = hub2.range_rows(sub91, 'up', el91['head_end'], el91['tail_start'],
+                              budget=250 * 1000)
+    assert [r['n'] for r in rup_big['rows']] == list(range(25, 12, -1)) \
+        and rup_big['met'] is True, rup_big                                    # 250KB → 12 小行+巨行全取
+
     # 服务面：HTTP + WS 全链
     port = start_hub_server(hub2, port=0)
     assert os.path.isfile(os.path.join(tmp, 'hub.json'))    # 自发现件已写
@@ -6035,13 +7055,14 @@ def _selftest():
         dg = json.load(resp)
     assert dg['proto'] == 1 and dg['subs'] == 0 and dg['books_loaded'] >= 1, dg
     with urllib.request.urlopen(base + '/jobs', timeout=5) as resp:
-        assert json.load(resp)['latest'] == 90   # job 90=窗口化锁刚喂的大账，已是最新场
+        assert json.load(resp)['latest'] == 91   # job 91=巨行不吞锁刚喂的大账，已是最新场
     with urllib.request.urlopen(base + '/', timeout=5) as resp:
         assert b'Projection' in resp.read()
 
     # 页面资产白名单（2026-09-26 拆分）：资产 200 且类型正确；未命中 404 且非
     # HTML——兜底吞 404 回 HTML 会害浏览器拒执行 module（整页黑、服务端零痕迹）。
     for _pc_path, _pc_kind in (('/pc/main.mjs', 'text/javascript'),
+                               ('/pc/identity.mjs', 'text/javascript'),
                                ('/pc/theme.css', 'text/css'),
                                ('/pc/app.css', 'text/css')):
         with urllib.request.urlopen(base + _pc_path, timeout=5) as resp:
@@ -6053,6 +7074,39 @@ def _selftest():
     except urllib.error.HTTPError as exc:
         assert exc.code == 404 and exc.headers.get('Content-Type', '').startswith('application/json'), \
             (exc.code, exc.headers.get('Content-Type'))
+
+    # 资产伺服三刀锁（2026-10-12 手机慢链路）：①无 Accept-Encoding=明文 200、
+    # 带 ETag 与 no-cache；②同 ETag 回访 → 304 零正文（重复访问不重传）；
+    # ③带 Accept-Encoding: gzip → 压缩出门、解压与明文逐字节一致、ETag 换
+    # gz 变体且再访 304。API 实况面（/health）保持 no-store 不受波及。
+    def _asset_get(path, headers=None):
+        _rq = urllib.request.Request(base + path, headers=headers or {})
+        try:
+            with urllib.request.urlopen(_rq, timeout=5) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read()
+
+    _st1, _hd1, _bd1 = _asset_get('/pc/main.mjs')
+    assert _st1 == 200 and not (_hd1.get('Content-Encoding') or ''), _st1
+    _et1 = _hd1.get('ETag')
+    assert _et1 and not _et1.startswith('W/'), _et1
+    assert _hd1.get('Cache-Control') == 'no-cache', _hd1.get('Cache-Control')
+    _st2, _hd2, _bd2 = _asset_get('/pc/main.mjs', {'If-None-Match': _et1})
+    assert _st2 == 304 and _bd2 == b'', (_st2, len(_bd2))
+    assert _hd2.get('ETag') == _et1, _hd2.get('ETag')
+    _st3, _hd3, _bd3 = _asset_get('/pc/main.mjs', {'Accept-Encoding': 'gzip'})
+    assert _st3 == 200 and _hd3.get('Content-Encoding') == 'gzip', \
+        (_st3, _hd3.get('Content-Encoding'))
+    assert gzip.decompress(_bd3) == _bd1, 'gzip 表示解压须与明文逐字节一致'
+    _et3 = _hd3.get('ETag')
+    assert _et3 != _et1 and _et3.startswith('W/'), (_et1, _et3)
+    _st4, _hd4, _bd4 = _asset_get('/pc/main.mjs',
+                                  {'Accept-Encoding': 'gzip', 'If-None-Match': _et3})
+    assert _st4 == 304 and _bd4 == b'', (_st4, len(_bd4))
+    with urllib.request.urlopen(base + '/health', timeout=5) as resp:
+        assert resp.headers.get('Cache-Control') == 'no-store', \
+            resp.headers.get('Cache-Control')
 
     # WS：握手 → 快照 → feed 推行/推直播
     import socket as _s
@@ -6403,24 +7457,32 @@ def _selftest():
     assert [i['text'] for i in frames[0]['items']] == ['乙的台词']
     assert hub2.feed(1, frames)['updated'] == 1      # 台词填进同一块（不新增行）
 
-    # 人类节点：human_wait 那拍开块——showprompt（演出提示）与 prompt（本节点
-    # 指令）**同容器各一个槽**。kind=真实类别（2026-09-19 用户拍板「来的什么
-    # 写什么」）：prompt 槽存引擎原始字段，「等待你的回应：」包装话归显示层。
+    # 人类节点（2026-10-12 换轴：等待=席位不是段）：human_wait 那拍**不开段行**，
+    # 演出提示与指令挂到等待席位（head_items 随等待帧下发，页面按席位直画输入卡）；
+    # 人交卷那一刻整段成型——showprompt→台词同容器一次开段收口（2026-10-13
+    # 起交卷段不装 prompt：指令题住在等待席上，段里装它只会闪现一轮就被策略
+    # 扣下）。「等待你的回应：」包装话归显示层。
     frames = pr.on_event('human_wait', {'wait_key': 'w3', 'node_name': 'n3',
                                         'scope': ['丙'], 'prompt': '投票',
                                         'showprompt': '轮到丙投票了'})
-    assert [f.get('op') for f in frames] == ['seg-open'], frames
-    assert frames[0]['actor'] == '丙', frames[0]
-    assert [i['text'] for i in frames[0]['items']] == ['轮到丙投票了', '投票'], frames[0]
-    assert [i['kind'] for i in frames[0]['items']] == ['showprompt', 'prompt'], frames[0]
+    assert frames == [], frames                       # 等待不再开段行
+    assert pr.briefs['w3']['actor'] == '丙', pr.briefs['w3']
+    assert [i['text'] for i in pr.briefs['w3']['head_items']] == ['轮到丙投票了', '投票'], pr.briefs['w3']
+    assert pr.waiting['w3']['prompt'] == '投票', pr.waiting['w3']
+    assert [i['text'] for i in pr.waiting['w3']['head_items']] == ['轮到丙投票了', '投票'], pr.waiting['w3']
     frames = pr.on_human_input({'wait_key': 'w3', 'body': {'reply': '投甲'}})
-    assert [i['text'] for i in frames[0]['items']] == ['投甲'], frames
-    assert frames[0]['open'] is False
+    # 交卷那一刻立段：开段+收口两帧同批（hub 侧一次落账成收口的一行）
+    assert [f.get('op') for f in frames] == ['seg-open', 'seg-fill'], frames
+    assert frames[0]['actor'] == '丙', frames[0]
+    assert [i['text'] for i in frames[0]['items']] == ['轮到丙投票了', '投甲'], frames[0]   # 2026-10-13 起交卷段不装 prompt（指令住等待席）
+    assert [i['kind'] for i in frames[0]['items']] == ['showprompt', 'say'], frames[0]   # 2026-10-13 起交卷段不装 prompt（指令住等待席）
+    assert frames[1]['open'] is False                 # 开段即收口：整段成型
 
-    # 无 showprompt 的人类节点：只有 prompt 指令那一条（没出现的不写）
+    # 无 showprompt 的人类节点：head_items 只有 prompt 指令那一条（没出现的不写）
     frames = pr.on_event('human_wait', {'wait_key': 'w3b', 'node_name': 'n3b',
                                         'scope': ['丙'], 'prompt': '再说一句'})
-    assert [i['text'] for i in frames[0]['items']] == ['再说一句'], frames
+    assert frames == [], frames
+    assert [i['text'] for i in pr.waiting['w3b']['head_items']] == ['再说一句'], pr.waiting['w3b']
 
     # 失败收口：块里已有段首旁白 → 补一条失败行（kind=fail）并收口
     pr.on_event('context_ready', {'node_name': 'n4', 'showprompt': '轮到丁'})
@@ -6692,8 +7754,11 @@ def _selftest():
     fH = prP.on_event('human_wait', {'node_name': 'nH', 'wait_key': 'wH',
                                      'actor_name': '猫猫', 'scope': ['猫猫', '甲'],
                                      'prompt': '请投票', 'showprompt': '轮到猫猫'})
-    assert hub2.feed(1, fH)['appended'] == 1
-    assert hub2.feed(1, prP.on_human_input({'wait_key': 'wH', 'body': {'reply': '投甲'}}))['updated'] == 1
+    assert fH == [], fH                               # 换轴：等待不开段，提示挂席位
+    assert [i['text'] for i in prP.waiting['wH']['head_items']] == ['轮到猫猫', '请投票'], prP.waiting['wH']
+    # 交卷那一刻整段成型（开段+收口同批）：此后 prompt 闸按席位在册走——
+    # on_human_input 不清席位（human_done 才收麦），交卷半拍 prompt 仍在。
+    assert hub2.feed(1, prP.on_human_input({'wait_key': 'wH', 'body': {'reply': '投甲'}}))['appended'] == 1
     # 主 Agent 段（role=main，戏外直喂）
     hub2.feed(1, [{'op': 'row', 'zone': 'outside', 'kind': 'section', 'actor': '导演',
                    'text': '', 'role': 'main', 'seg': 'm:P',
@@ -6707,16 +7772,16 @@ def _selftest():
     visP = ['showprompt', 'name', 'cot', 'tool', 'tool_result', 'say']
     # 上帝视角：showprompt 显示、AI prompt 扣下、人类 prompt 显示（等待中）
     assert seg_kinds('god', 'w:wP') == visP
-    assert seg_kinds('god', 'w:wH') == ['showprompt', 'prompt', 'name', 'say']
+    assert seg_kinds('god', 'w:wH') == ['showprompt', 'name', 'say']   # 交卷段不装 prompt（2026-10-13）
     assert seg_kinds('god', 'm:P') == ['name', 'cot', 'say']
     # 戏内视角：AI 段 prompt 扣、showprompt 照显示；人类段等待中 prompt 同样在
     assert seg_kinds('stage', 'w:wP') == visP
-    assert seg_kinds('stage', 'w:wH') == ['showprompt', 'prompt', 'name', 'say']
+    assert seg_kinds('stage', 'w:wH') == ['showprompt', 'name', 'say']
     # AI 角色窗（甲）：自己的段 prompt 扣、showprompt 照显示；人类段扣 prompt
     assert seg_kinds('actor:甲', 'w:wP') == visP
     assert seg_kinds('actor:甲', 'w:wH') == ['showprompt', 'name', 'say']
     # 人类角色窗（猫猫，human 类）：自己的题看得见（等待中）
-    assert seg_kinds('actor:猫猫', 'w:wH') == ['showprompt', 'prompt', 'name', 'say']
+    assert seg_kinds('actor:猫猫', 'w:wH') == ['showprompt', 'name', 'say']
     # 收麦（human_done 全清同款）→ prompt 全视角扣下：「输入完就不用了」；
     # showprompt 照在。此后各视角断言都在收麦态下跑（历史段的 prompt 不可见）。
     hub2.set_waiting(None)   # 全清（None=落幕收麦同款；空 dict 是无键 no-op）
@@ -6733,7 +7798,7 @@ def _selftest():
     assert seg_kinds('actor:导演', 'm:P') is None
     # 账本原文不动：replay（档案读法）永远全量
     repH = [r for r in hub2.replay(1) if r.get('seg') == 'w:wH'][0]
-    assert [i['kind'] for i in repH['items']] == ['showprompt', 'prompt', 'name', 'say']
+    assert [i['kind'] for i in repH['items']] == ['showprompt', 'name', 'say']   # 账本原文同样不含 prompt（2026-10-13 起交卷段不装）
 
     # 订阅队列上限（消费端卡死防线）：塞满后广播不再入队、不炸不堵——真实
     # 场景由 _broadcast 断连收场（ws 非 None），重连有快照不丢历史
@@ -6753,8 +7818,8 @@ def _selftest():
     hub8 = ProjectionHub(data_dir=tmp)
     jl = hub8.jobs()
     jrows = {x['job_id']: x['rows'] for x in jl}
-    assert sorted(jrows) == [1, 2, 3, 4, 9, 90] and jrows[2] == 0 and jrows[3] == 1 \
-        and jrows[4] == 5 and jrows[9] == 1, jrows          # 9=花名册×出场并档测试场
+    assert sorted(jrows) == [1, 2, 3, 4, 9, 90, 91] and jrows[2] == 0 and jrows[3] == 1 \
+        and jrows[4] == 5 and jrows[9] == 1 and jrows[91] == 26, jrows   # 9=花名册×出场并档测试场；91=巨行不吞锁
     assert not hub8._books, hub8._books.keys()          # 清单没把账本装进来
     assert hub8.latest_job() == 1 and not hub8._books   # 「最新」同样只盘点
                                                         #（末行时刻最新的是 j1——队列上限测试刚喂过）
@@ -6822,6 +7887,37 @@ def _selftest():
     assert _session_of_job(os.path.join(hubcs.dir_path, '74',
                                         'journal.jsonl')) is None
 
+    # 整场回放窗口化（2026-10-12）：win 带入 → 头尾各留、中间省略；elided 的
+    # 边界是拼接列表的**位置**不是行号（5001 两块行号都从 1 起，按行号对不了
+    # 账）；无 win=全量（elided=None，REST 老消费方零回归）。
+    snap_w = hubcs.snapshot_chronica(5001, win=1)   # 预算极小：必省略
+    el = snap_w['elided']
+    assert el and el['head_end'] == 0 and el['tail_start'] == 3 \
+        and el['rows'] == 2, (el,)
+    assert len(snap_w['rows']) == 2 \
+        and snap_w['rows'][0]['text'] == '第一幕' \
+        and snap_w['rows'][-1]['text'] == '第二幕台词', snap_w['rows']
+    assert hubcs.snapshot_chronica(5001)['elided'] is None
+    # 展开读取（chronica_range）：同尺位置切；dn/up 两向；预算压线整行带走、
+    # met=中间取空；越界/坏参回空块 met=True（页面安静摘省略号）。
+    rr = hubcs.chronica_range(5001, 'god', 'dn', el['head_end'], el['tail_start'], win=1)
+    assert rr['dir'] == 'dn' and len(rr['rows']) == 1 and not rr['met'], rr
+    assert rr['rows'][0]['text'] == '第一幕台词', rr            # 从头往后：头边界下一行
+    ru = hubcs.chronica_range(5001, 'god', 'up', el['head_end'], el['tail_start'], win=1)
+    assert ru['dir'] == 'up' and len(ru['rows']) == 1 and not ru['met'], ru
+    assert ru['rows'][0]['text'] == '第二幕', ru                # 从尾往前：尾边界上一行
+    rmet = hubcs.chronica_range(5001, 'god', 'dn', el['head_end'], el['tail_start'])
+    assert rmet['met'] and [r['text'] for r in rmet['rows']] == \
+        ['第一幕台词', '第二幕'], rmet               # 大预算：中间全取、序不乱
+    # 页面按位置拼接：头 + dn 块 + 尾 = 全量原序（展开重建的语义锁）
+    full = hubcs.snapshot_chronica(5001)['rows']
+    rebuilt = [full[el['head_end']]] + rmet['rows'] + [full[el['tail_start']]]
+    assert [r['text'] for r in rebuilt] == [r['text'] for r in full], rebuilt
+    assert hubcs.chronica_range(5001, 'god', 'dn', 99, 100) == \
+        {'dir': 'dn', 'rows': [], 'met': True}
+    assert hubcs.chronica_range(5001, 'god', 'dn', 'x', None) == \
+        {'dir': 'dn', 'rows': [], 'met': True}
+
     # 跨 Session 过滤（2026-09-19 用户拍板：只投影当前 Job 所在的主 Session）：
     # 别的 dsh 会话喂来的戏外行（src_seq=main:<sid>:…）不落账；本场的照收；
     # 桥喂的戏内行不带 main: 前缀，不受影响；owner 未登记则放行（老行为）。
@@ -6878,10 +7974,10 @@ def _selftest():
     assert left == ['历史本场'], left
     assert len(hubw.replay(13)) == 2                     # 账本原文未动（不删数据）
 
-    # 段生命周期（2026-09-19 用户拍板：进节点即开块、有啥就往里填）：
-    # 开块落在 ai_request / human_wait（带 wait_key，唯一归属——par 同名节点也不
-    # 串；node_start 不带 wait_key，不参与段）→ 段首旁白/提问随块同批落账 →
-    # 交卷往里填内容并收口；全程只有一行（原位改写），行号不重排。
+    # 段生命周期（2026-09-19 用户拍板：进节点即开块、有啥就往里填；2026-10-12
+    # 换轴修订：AI 段开块仍在 ai_request，人类段改在交卷那拍整段成型——等待=席位
+    # 不是段，human_wait 只挂席位）。wait_key 唯一归属——par 同名节点也不串；
+    # node_start 不带 wait_key，不参与段。AI 段全程只有一行（原位改写）。
     hubs = ProjectionHub(data_dir=tmp)
     pr3 = EventProjector()
     assert pr3.on_event('node_start', {'node_name': 'n1', 'node_type': 'ai',
@@ -6912,20 +8008,23 @@ def _selftest():
     assert rows[0]['items'][0]['text'] == '请发言', rows[0]['items'][0]
     with open(os.path.join(tmp, '21', 'journal.jsonl'), encoding='utf-8') as f:
         assert len([x for x in f.read().splitlines() if x.strip()]) == 1   # 一场一节点一行
-    # 人类节点同构：human_wait 那拍开块（席位名开块即有）——旁白与等待提示同容器
+    # 人类节点同构（换轴）：等待不开段；交卷那一刻整段成型（旁白+台词同容器；
+    # 2026-10-13 起指令 prompt 不进段——指令题住在等待席上）
     pr4 = EventProjector()
     f4 = pr4.on_event('human_wait', {'node_name': 'n2', 'wait_key': 'w202',
                                      'scope': ['乙'], 'prompt': '投票',
                                      'showprompt': '轮到乙了'})
-    assert [f.get('op') for f in f4] == ['seg-open'], f4
-    assert f4[0]['seg'] == 'w:w202' and f4[0]['actor'] == '乙', f4[0]
-    assert [i['text'] for i in f4[0]['items']] == ['轮到乙了', '投票'], f4[0]
+    assert f4 == [] and pr4.briefs['w202']['actor'] == '乙', (f4, pr4.briefs)
+    assert [i['text'] for i in pr4.waiting['w202']['head_items']] == ['轮到乙了', '投票'], pr4.waiting['w202']
     f4 = pr4.on_human_input({'wait_key': 'w202', 'body': {'reply': '投甲'}})
-    assert f4[0]['open'] is False and f4[0]['items'][0]['text'] == '投甲', f4
+    assert [f.get('op') for f in f4] == ['seg-open', 'seg-fill'], f4
+    assert f4[0]['seg'] == 'w:w202' and f4[0]['actor'] == '乙', f4[0]
+    assert [i['text'] for i in f4[0]['items']] == ['轮到乙了', '投甲'], f4[0]   # 指令不进段（2026-10-13）
+    assert f4[1]['open'] is False, f4[1]
 
-    # 人类段交卷搬家（2026-09-27 用户拍板：人类发言以完成时间为准插入排序，
-    # AI 段仍以开段到达序为准）：human_wait 那拍照旧开块占号，交卷收口这一拍
-    # 整段搬到账末重新落号，旧位留墓碑；中间有别的行（AI 段）才搬，已在账末不搬。
+    # 人类段交卷搬家（2026-09-27 用户拍板：人类发言以完成时间为准插入排序）。
+    # 2026-10-12 换轴后人类段交卷那拍成型、本就落账末；搬家逻辑保留给「段先在」
+    # 的旧路（直喂旧形状等待段+席位在册）——本场景即直喂遗留形态：收口仍搬账末。
     hubR = ProjectionHub(data_dir=tmp)
     prR = EventProjector()
     prR.set_waiting_sink(hubR.set_waiting)
@@ -6933,11 +8032,15 @@ def _selftest():
     fr = prR.on_event('ai_request', {'node_name': 'nR1', 'wait_key': 'w201R',
                                      'actor_name': '甲', 'blocks': {'showprompt': '甲开始'}})
     assert hubR.feed(61, fr)['appended'] == 1
-    # 人类节点开块（等待期块可见，头部槽照常可读）
-    fr = prR.on_event('human_wait', {'node_name': 'nR2', 'wait_key': 'w202R',
-                                     'actor_name': '乙', 'scope': ['乙'],
-                                     'prompt': '投票', 'showprompt': '轮到乙了'})
+    # 直喂旧形状人类等待段（升级换代前的遗留账形态：human_wait 开段占号）
+    fr = [{'op': 'seg-open', 'kind': 'section', 'role': 'human', 'zone': 'inplay',
+           'seg': 'w:w202R', 'open': True, 'actor': '乙', 'targets': ['乙'],
+           'items': [{'kind': 'showprompt', 'text': '轮到乙了'},
+                     {'kind': 'prompt', 'text': '投票'}]}]
     assert hubR.feed(61, fr)['appended'] == 1
+    hubR.set_waiting([{'job_id': 61, 'wait_key': 'w202R', 'node': 'nR2',
+                       'actor': '乙', 'scope': ['乙'], 'prompt': '投票',
+                       'host': 'dsh', 'seg': 'w:w202R', 'out_vars': [], 'views': []}])
     # 又来一个 AI 段（par 兄弟分支），把人类段顶离账末
     fr = prR.on_event('ai_request', {'node_name': 'nR3', 'wait_key': 'w203R',
                                      'actor_name': '丙', 'blocks': {'showprompt': '丙开始'}})
@@ -6945,8 +8048,9 @@ def _selftest():
     rows = hubR.snapshot(61, 'god')['rows']
     assert [r['n'] for r in rows] == [1, 2, 3], rows
     assert [r['seg'] for r in rows] == ['w:w201R', 'w:w202R', 'w:w203R'], rows
-    # 人类交卷：段应从 2 号搬到 4 号（账末），1、3 号 AI 段原地不动
-    res = hubR.feed(61, prR.on_human_input({'wait_key': 'w202R', 'body': {'reply': '投甲'}}))
+    # 人类交卷（直喂旧形状段的收口 fill）：段应从 2 号搬到 4 号（账末），1、3 号 AI 段原地不动
+    res = hubR.feed(61, [{'op': 'seg-fill', 'seg': 'w:w202R',
+                          'items': [{'kind': 'say', 'text': '投甲'}], 'open': False}])
     rows = hubR.snapshot(61, 'god')['rows']
     assert [r['n'] for r in rows] == [1, 3, 4], rows
     assert [r['seg'] for r in rows] == ['w:w201R', 'w:w203R', 'w:w202R'], rows
@@ -6995,18 +8099,20 @@ def _selftest():
     hubG.feed(71, prG.on_event('ai_request', {'node_name': '[说话]', 'wait_key': 'wa1',
                                               'actor_name': '@乙', 'scope': ['@乙']}))
     assert hubG.feed(71, prG.on_human_input(
-        {'wait_key': 'wg1', 'body': {'reply': '第一条'}}))['updated'] == 1
+        {'wait_key': 'wg1', 'body': {'reply': '第一条'}}))['appended'] == 1   # 交卷整段成型
     hubG.feed(71, prG.on_event('flow_paused', {}))
     hubG.feed(71, prG.on_event('flow_start', {'name': '世代', 'resumed': True}))
     hubG.feed(71, prG.on_event('human_wait', {'node_name': '[发言]', 'wait_key': 'wg1',
                                               'actor_name': '@人类', 'scope': ['@人类'],
                                               'prompt': '请发言'}))
+    # 换轴：等待不开段，世代号不动；交卷那一刻撞上已收口的同键段——席位在册
+    # 构成让位许可（_seg_open 三查第二查），开 :g2 世代段接住新台词。
+    assert hubG.feed(71, prG.on_human_input(
+        {'wait_key': 'wg1', 'body': {'reply': '第二条'}}))['appended'] == 1
     bg = hubG._book(71)
     assert bg.seg_gen.get(W1) == 2, bg.seg_gen
     _wl = hubG.current_waiting()
-    assert len(_wl) == 1 and _wl[0].get('seg') == W1 + ':g2', _wl
-    assert hubG.feed(71, prG.on_human_input(
-        {'wait_key': 'wg1', 'body': {'reply': '第二条'}}))['updated'] == 1
+    assert len(_wl) == 1 and _wl[0].get('seg') == W1 + ':g2', _wl   # 镜像随段落地改签
     hubG.feed(71, prG.on_event('human_done', {}))
     bg = hubG._book(71)
     secs = [r for r in bg.rows if r.get('kind') == 'section' and r.get('role') == 'human']
@@ -7015,20 +8121,28 @@ def _selftest():
     assert len(secs) == 2 and says == [['第一条'], ['第二条']], says
     assert secs[1]['seg'] == W1 + ':g2', secs[1]['seg']
     assert bg.segs.get(W1) == secs[1]['n'], bg.segs.get(W1)
-    # 旧段还开着时同键开段照旧幂等拒（重复投喂防线不变）
+    # 换轴第三轮：等待不开段（世代号不动）；交卷撞已收口段 + 席位在册 → 让位 :g3
     hubG.feed(71, prG.on_event('flow_paused', {}))
     hubG.feed(71, prG.on_event('flow_start', {'name': '世代', 'resumed': True}))
     hubG.feed(71, prG.on_event('human_wait', {'node_name': '[发言]', 'wait_key': 'wg1',
                                               'actor_name': '@人类', 'scope': ['@人类'],
                                               'prompt': '请发言'}))
     bg = hubG._book(71)
+    assert bg.seg_gen.get(W1) == 2, bg.seg_gen
+    assert hubG.feed(71, prG.on_human_input(
+        {'wait_key': 'wg1', 'body': {'reply': '第三条'}}))['appended'] == 1
+    bg = hubG._book(71)
     assert bg.seg_gen.get(W1) == 3, bg.seg_gen
-    _wl3 = hubG.current_waiting()
-    assert len(_wl3) == 1 and _wl3[0].get('seg') == W1 + ':g3', _wl3
     g3n = [r for r in bg.rows if r.get('seg') == W1 + ':g3'][-1]['n']
     assert bg.segs.get(W1) == g3n, bg.segs.get(W1)
+    # 同键裸重放开段：交卷让位那一刻席位 seg 已随镜像改签到世代键 :g3——基键
+    # 重投不再对上让位许可（席位亮的是新键），幂等拒（协议 §8 防线照旧）；
+    # 收麦后同尺照拒。
     assert hubG.feed(71, [{'op': 'seg-open', 'seg': W1, 'actor': '@人类'}])['appended'] == 0, \
-        '开着的世代段：重复开段仍幂等拒'
+        '交卷让位后席位已指 :g3：基键重投无许可，幂等拒'
+    hubG.feed(71, prG.on_event('human_done', {}))
+    assert hubG.feed(71, [{'op': 'seg-open', 'seg': W1, 'actor': '@人类'}])['appended'] == 0, \
+        '收麦后重复开段幂等拒'
     # 冷加载：路由键指向最新世代行、世代簿回血，下次让位接着编
     hubG2 = ProjectionHub(data_dir=tmp)
     b2 = hubG2._book(71)
@@ -7197,16 +8311,19 @@ def _selftest():
     fh = prh.on_event('human_wait', {'node_name': '[陈述]', 'wait_key': 'wH1',
                                      'actor_name': '@猫猫', 'prompt': '你手里没有词',
                                      'scope': ['@Eve', '@小猫咪', '@猫猫']})
-    assert fh[0]['op'] == 'seg-open' and fh[0]['actor'] == '@猫猫', fh[0]
-    assert [i['text'] for i in fh[0]['items']] == ['你手里没有词'], fh[0]
+    assert fh == [], fh                                # 换轴：等待不开段
+    assert prh.briefs['wH1']['actor'] == '@猫猫', prh.briefs['wH1']
+    assert [i['text'] for i in prh.waiting['wH1']['head_items']] == ['你手里没有词'], prh.waiting['wH1']
     # 名字缺失（老引擎/异常）＋多席位 scope：宁可空着，也不瞎指第一个人
-    fh = EventProjector().on_event('human_wait', {'node_name': '[陈述]', 'wait_key': 'wH3',
-                                                 'scope': ['@Eve', '@小猫咪', '@猫猫']})
-    assert fh[0]['actor'] == '', fh[0]
+    prh3 = EventProjector()
+    prh3.on_event('human_wait', {'node_name': '[陈述]', 'wait_key': 'wH3',
+                                 'scope': ['@Eve', '@小猫咪', '@猫猫']})
+    assert prh3.briefs['wH3']['actor'] == '', prh3.briefs['wH3']
     # 单人 scope（scope: self）照旧兜底
-    fh = EventProjector().on_event('human_wait', {'node_name': '[投票]', 'wait_key': 'wH4',
-                                                 'scope': ['@猫猫']})
-    assert fh[0]['actor'] == '@猫猫', fh[0]
+    prh4 = EventProjector()
+    prh4.on_event('human_wait', {'node_name': '[投票]', 'wait_key': 'wH4',
+                                 'scope': ['@猫猫']})
+    assert prh4.briefs['wH4']['actor'] == '@猫猫', prh4.briefs['wH4']
 
     # 人类等待镜像（2026-09-20 投影页人类输入；2026-10-02 复数化）：human_wait
     # SET（按 wait_key upsert）→ sink 收整张席位清单（list，序=human_wait 到达
@@ -8165,12 +9282,19 @@ def _selftest():
     f9 += prS.on_post_speech({'wait_key': 'wAI', 'payload': '甲说了',
                               'body': {'steps': [{'cot': '甲想'}]}})
     f9 += prS.on_event('human_wait', {'node_name': '[chat_human]', 'wait_key': 'wHU',
-                                      'actor_name': '猫猫', 'scope': ['猫猫']})   # 无 prompt：开段即全空
+                                      'actor_name': '猫猫', 'scope': ['猫猫']})   # 换轴：等待不开段
     f9 += prS.on_event('human_wait', {'node_name': '[ask]', 'wait_key': 'wASK',
                                       'actor_name': '乙', 'scope': ['乙'],
                                       'prompt': '乙被问却没答'})
+    # 直喂两个旧形状等待段（升级换代前的遗留账形态，键=旧版投影器带 host 口径）：
+    # 全空段 + 只剩提问槽的段
+    f9 += [{'op': 'seg-open', 'kind': 'section', 'role': 'human', 'zone': 'inplay',
+            'seg': 'w:dsh:wHU', 'open': True, 'actor': '猫猫', 'targets': ['猫猫'], 'items': []},
+           {'op': 'seg-open', 'kind': 'section', 'role': 'human', 'zone': 'inplay',
+            'seg': 'w:dsh:wASK', 'open': True, 'actor': '乙', 'targets': ['乙'],
+            'items': [{'kind': 'prompt', 'text': '乙被问却没答'}]}]
     res9 = hub9.feed(91, f9, source='dsh')
-    assert res9['failed'] == [] and res9['appended'] == 3, res9   # 3 个开段（交卷是原位改写）
+    assert res9['failed'] == [] and res9['appended'] == 3, res9   # AI 段 + 两个遗留等待段
     assert [r['n'] for r in hub9.snapshot(91, 'god')['rows']] == [1, 2, 3]
     # 幕落：收口帧（草稿转正）在前、play_end 收尾——与 EventProjector.flow_done 同构
     f9end = prS.on_event('flow_done', {'summary': '完'})
@@ -8260,6 +9384,88 @@ def _selftest():
     assert snap81 == {'ok': True, 'count': 2}, snap81       # 退化全账：Eve + 小猫（deepseek 新票赢）
     assert hub10.cast_job(81)['cast']['小猫']['host'] == 'deepseek'
 
+    # ── 演员绑定账（actor↔会话/人类，2026-10-10）──────────────────────────
+    # 键=@actor 全名照抄；type=ai（host+sid）/human（user_id 占位）；提名制同 cast。
+    hub11 = ProjectionHub(data_dir=tmp)
+    assert hub11.actor_preference_set('web', 'chat.deepseek.com:s1', '@1号',
+                                      'ai')['ok']
+    assert hub11.actor_preference_set('web', 'chatglm.cn:t9', '@玩家1',
+                                      'human')['ok']
+    v11 = hub11.actor_preferences_view()
+    assert v11['bindings']['@1号'] == {'sid': 'chat.deepseek.com:s1', 'host': 'web', 'type': 'ai'}, v11
+    assert v11['bindings']['@玩家1'] == {'sid': 'chatglm.cn:t9', 'host': 'web',
+                                         'type': 'human', 'user_id': ''}, v11
+    # 非法定性当场拒
+    assert hub11.actor_preference_set('web', 's', '@x', 'robot')['ok'] is False
+    # 一席一格：同会话提新演员直接顶替；同演员跨席重提=最后指派算数
+    assert hub11.actor_preference_set('web', 'chat.deepseek.com:s1', '@2号', 'ai')['ok']
+    assert hub11.actor_preference_set('dsh', 'sess-d', '@1号', 'ai')['ok']
+    v11 = hub11.actor_preferences_view()
+    assert v11['bindings']['@1号'] == {'sid': 'sess-d', 'host': 'dsh', 'type': 'ai'}, v11
+    assert set(v11['bindings']) == {'@1号', '@玩家1', '@2号'}, v11
+    # 退票：撤掉当选者，该演员回自由身；别的条目不动
+    assert hub11.actor_preference_set('dsh', 'sess-d', None)['ok']
+    assert '@1号' not in hub11.actor_preferences_view()['bindings']
+    # 冷加载一致（新 hub 实例读同一目录）
+    hub11b = ProjectionHub(data_dir=tmp)
+    assert hub11b.actor_preferences_view()['bindings']['@玩家1']['type'] == 'human'
+    assert hub11b.actor_preferences_view()['bindings']['@2号']['sid'] == 'chat.deepseek.com:s1'
+
+    # ── 演员定格账（2026-10-10「mailbox 认演员」）──────────────────────────
+    # 开演誊写、演出中冻结（用户拍板：演出中不许改绑，改绑下次 job 生效）；
+    # 只补空位不覆写；读账键=@ 全名。
+    hub11c = ProjectionHub(data_dir=tmp)
+    snap11 = hub11c.actor_job_snapshot(901)
+    assert snap11['ok'] and snap11['count'] >= 2, snap11        # @玩家1/@2号 当选举脸
+    v11c = hub11c.actor_job_view(901)
+    assert v11c['cast']['@2号'] == {'sid': 'chat.deepseek.com:s1', 'host': 'web'}, v11c
+    # 演出中改绑偏好账：在跑的戏不受扰（定格账原样）、下次 job 才生效
+    hub11c.actor_preference_set('dsh', 'sess-d', '@2号', 'ai')
+    assert hub11c.actor_job_view(901)['cast']['@2号']['host'] == 'web'
+    snap11b = hub11c.actor_job_snapshot(902)
+    assert hub11c.actor_job_view(902)['cast']['@2号']['host'] == 'dsh'
+    # 只补空位不覆写：同 job 重入不换人；手工登记的条目原样保留
+    assert hub11c.actor_job_entry_put(901, '@临时', 'sid-x', 'web')['ok']
+    hub11c.actor_job_snapshot(901)
+    assert hub11c.actor_job_view(901)['cast']['@临时'] == {'sid': 'sid-x', 'host': 'web'}
+    assert hub11c.actor_job_view(901)['cast']['@2号']['host'] == 'web'
+
+    # ── user 登记账（2026-10-11 双user 刀B）────────────────────────────
+    # ① human 条目豁免在线过滤：人类绑定锚在 user 不在宿主，投影中心不是
+    #    门铃客户端——全离线时人类提名照样当选（AI 提名按没提过算）。
+    hub11d = ProjectionHub(data_dir=tmp)
+    hub11d.set_doorbell_live_hosts(lambda: [])           # 全离线
+    hub11d.actor_preference_set('web', 'sess-ai', '@AI席', 'ai')            # 不在线宿主
+    hub11d.actor_preference_set('projection', 'u-甲', '@玩家1', 'human', 'u-甲')
+    _snap11d = hub11d.actor_job_snapshot(910)
+    _v11d = hub11d.actor_job_view(910)['cast']
+    assert '@AI席' not in _v11d, _v11d                   # AI 提名：宿主离线=没提过
+    assert _v11d['@玩家1'] == {'sid': 'u-甲', 'host': 'projection',
+                               'type': 'human', 'user_id': 'u-甲'}, _v11d
+    # ② 在线宿主的 AI 提名照常；human 条目 user_id 随定格誊写
+    hub11d.set_doorbell_live_hosts(lambda: ['web'])
+    hub11d.actor_job_snapshot(911)
+    _v11d = hub11d.actor_job_view(911)['cast']
+    assert _v11d.get('@AI席', {}).get('host') == 'web', _v11d
+    assert _v11d['@玩家1']['user_id'] == 'u-甲', _v11d
+    # ③ 等待席镜像补 user（刀C 驿站查账）：引擎只报 actor，hub 查定格账把
+    #    user 标到席位上（投影页按它点亮输入席）；查不到的席不带 user。
+    hub11d.set_waiting({'job_id': 911, 'wait_key': 'wU1', 'actor': '@玩家1',
+                        'host': 'web', 'views': []})
+    hub11d.set_waiting({'job_id': 911, 'wait_key': 'wU2', 'actor': '@无名',
+                        'host': 'web', 'views': []})
+    _seats11d = {s['wait_key']: s for s in hub11d.current_waiting()}
+    assert _seats11d['wU1'].get('user') == 'u-甲', _seats11d
+    assert 'user' not in _seats11d['wU2'], _seats11d
+    # ④ 认领即时生效（刀E）：写 human 提名 → 补定格（只补空位）→ 现席重标——
+    #    没主的席当场有主（HTTP 处理器同款三步，此处锁核心两步）。
+    hub11d.actor_preference_set('projection', 'u-乙', '@无名', 'human', 'u-乙')
+    hub11d.actor_job_snapshot(911)
+    _n = hub11d.refresh_waiting_users()
+    assert _n == 1, _n
+    _seats11d = {s['wait_key']: s for s in hub11d.current_waiting()}
+    assert _seats11d['wU2'].get('user') == 'u-乙', _seats11d
+
     # ── hub 唯一化：HubClient 双模客户端（2026-09-25）────────────────────
     # ① 复用模式：地址簿指向活 hub → 不自起、不覆写地址簿，喂送/登记全走
     #    HTTP，落进同一本账。
@@ -8279,6 +9485,8 @@ def _selftest():
     assert ck.has_owner(50) is True and hubk.host_book(50) == {'Client_A': ['sess-k']}
     ck.set_cast(50, ['@A', '@B'])
     assert hubk._cast.get(50) == ['@A', '@B']
+    ck.set_cast(50, ['@A', '@B'], humans=['@A'])          # 复用模式捎带 humans（HTTP 面）
+    assert hubk.views(50)['humans'] == ['@A'], hubk.views(50)
     ck.remember_display(50, '@A（猫猫）')
     assert any('猫猫' in v for v in hubk._display[50].values())
     ck.set_waiting({'job_id': 50, 'wait_key': 'wK1', 'host': 'Client_A',
@@ -8394,6 +9602,293 @@ def _selftest():
     assert jcmap[5001]['rows'] == 2 and jcmap[5002]['rows'] == 2, jc  # 旧缓存原样信，不漂
     # latest 同尺：5003 的固定旧时间戳（17e12）比 5002 的真实时刻旧——最新仍落 5002
     assert hubC.latest_job() == 5002, hubC.latest_job()
+
+    # ── 设备登记账（2026-10-11 刀F）：登录落账 → 交卷/认领按登记 user 对号 ──
+    # 独立 hub + 独立数据根起独立服务面（hubsn 同款先例）：会写演员账/设备账
+    # 测试条目，别污染主 tmp 的断言。
+    tmpD = tempfile.mkdtemp(prefix='femo-hub-test-dev-')
+    hubD = ProjectionHub(data_dir=tmpD)
+    portD = start_hub_server(hubD, port=0)
+    baseD = 'http://127.0.0.1:%d' % portD
+
+    def _post(path, payload):
+        rq = urllib.request.Request(baseD + path, method='POST',
+                                    data=json.dumps(payload).encode('utf-8'),
+                                    headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(rq, timeout=5) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.load(exc)
+    # 登记两台设备（HTTP 面=页面登录门的正身路径）：落盘、可查、重复登记覆盖
+    st, out = _post('/api/user-login', {'device_id': 'dev-A', 'user_id': 'u1', 'name': '甲'})
+    assert st == 200 and out.get('ok'), (st, out)
+    st, out = _post('/api/user-login', {'device_id': 'dev-B', 'user_id': 'u2'})
+    assert st == 200 and out.get('ok'), (st, out)
+    assert hubD.device_user_of('dev-A') == 'u1' and hubD.device_user_of('dev-B') == 'u2'
+    st, out = _post('/api/user-login', {'device_id': 'dev-A', 'user_id': 'u9'})
+    assert st == 200 and hubD.device_user_of('dev-A') == 'u9'
+    assert os.path.isfile(os.path.join(tmpD, 'logins.json'))
+    # 认领闸（HTTP 面）：human 型绑定带 device_id——登记 user 必须就是被绑 user
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u2', 'actor': '@乙',
+                     'type': 'human', 'user_id': 'u2', 'device_id': 'dev-A'})
+    assert st == 403 and not out.get('ok'), (st, out)      # dev-A 登记的是 u9≠u2
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u2', 'actor': '@乙',
+                     'type': 'human', 'user_id': 'u2', 'device_id': 'dev-B'})
+    assert st == 200 and out.get('ok'), (st, out)          # 本人对认领放行
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'dsh', 'sid': 'sess-x', 'actor': '@丙', 'type': 'ai'})
+    assert st == 200 and out.get('ok'), (st, out)          # 不带设备号的老调用方不拦
+    # 抢绑闸（2026-10-11 双user 刀I，用户拍板「有别人绑定过的 actor 应显示（已被
+    # 别人绑定）」的效果闸）：@乙 已归 u2——u9 的设备来抢，响亮 409 拒收；本人重复
+    # 认领（幂等/改绑落回）照常放行；没主的角色登记对号即可认。不带设备号的老
+    # 调用方不拦（上一行 @丙 同尺）。
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u9', 'actor': '@乙',
+                     'type': 'human', 'user_id': 'u9', 'device_id': 'dev-A'})
+    assert st == 409 and '已被别人绑定' in out.get('error', ''), (st, out)
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u2', 'actor': '@乙',
+                     'type': 'human', 'user_id': 'u2', 'device_id': 'dev-B'})
+    assert st == 200 and out.get('ok'), (st, out)          # 本人重报=放行（幂等）
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u9', 'actor': '@丁',
+                     'type': 'human', 'user_id': 'u9', 'device_id': 'dev-A'})
+    assert st == 200 and out.get('ok'), (st, out)          # 没主的角色可认领
+    hubD.actor_preference_set('dsh', 'sess-y', '@戊', 'ai')
+    st, out = _post('/sessions/actor-preference',
+                    {'host': 'projection', 'sid': 'u9', 'actor': '@戊',
+                     'type': 'human', 'user_id': 'u9', 'device_id': 'dev-A'})
+    assert st == 409 and '已被别人绑定' in out.get('error', ''), (st, out)
+    hubD.stop_server()
+
+    # 交卷闸（hub 面）：席位有主才闸——未登记设备/别人设备响亮拒收，本人放行；
+    # 无主席与不带设备号的程序化调用不拦（闸治「乱」不治冒充）。
+    class _Box:
+        def __init__(self): self.n = 0
+        def post(self, **kw):
+            self.n += 1
+            return {'id': 'L%d' % self.n}
+        def pending_out_by_ref(self, ref): return None
+    box = _Box()
+    hubD.set_mailbox(box)
+    hubD.user_login('dev-C', 'u1', '甲本机')   # 席主本人（u1）的设备
+    hubD.set_waiting({'wait_key': 'wg', 'job_id': 1, 'actor': '@甲',
+                      'user': 'u1', 'host': 'dsh', 'seg': 'w:wg', 'node': '[发言]'})
+    code, out = hubD.human_input('wg', '替甲说话', device_id='dev-B')
+    assert code == 403 and '不能替别人发言' in out.get('error', ''), (code, out)
+    code, out = hubD.human_input('wg', '没登记的设备', device_id='dev-ghost')
+    assert code == 403 and '没登记' in out.get('error', ''), (code, out)
+    code, out = hubD.human_input('wg', '本人发言', device_id='dev-C')
+    assert code == 200 and out.get('posted') and box.n == 1, (code, out)
+    hubD.set_waiting({'wait_key': 'wfree', 'job_id': 99, 'actor': '@乙',
+                      'user': None, 'host': 'dsh', 'seg': 'w:wfree', 'node': '[自由]'})
+    code, out = hubD.human_input('wfree', '无主席不闸', device_id='dev-B')
+    assert code == 200 and out.get('posted') and box.n == 2, (code, out)
+    code, out = hubD.human_input('wfree', '程序化不拦', device_id=None)
+    assert code == 200 and out.get('posted') and box.n == 3, (code, out)
+
+    # ── 剧本人类演员名单（2026-10-11 双user 刀I，用户拍板「对于当前剧本，如果
+    #    里面有人类 actor，就显示这个按钮」）：随花名册捎带（flow_start 现场，
+    #    解析权在引擎）、与花名册同文件落盘、views 载荷带给页面（「认领角色」
+    #    钮的下拉数据源）。不捎=保持库里原值（老桥零回归）；空表=这剧本没有
+    #    人类角色（显式清）。
+    tmpI = tempfile.mkdtemp(prefix='femo-hub-humans-')
+    hubI = ProjectionHub(data_dir=tmpI)
+    hubI.set_cast(6001, ['@A', '@人类1', '@人类2'], humans=['@人类1', '@人类2'])
+    assert hubI.views(6001)['humans'] == ['@人类1', '@人类2'], hubI.views(6001)
+    with open(os.path.join(tmpI, '6001', 'cast.json'), encoding='utf-8') as f:
+        assert json.load(f).get('humans') == ['@人类1', '@人类2']   # 与花名册同文件落盘
+    hubI2 = ProjectionHub(data_dir=tmpI)                            # 重启：从盘上恢复
+    assert hubI2.views(6001)['humans'] == ['@人类1', '@人类2'], hubI2.views(6001)
+    hubI2.set_cast(6002, ['@B'])                                    # 老调用方不捎 humans
+    assert hubI2.views(6002)['humans'] == [], hubI2.views(6002)
+    assert hubI2.views(None)['humans'] == []                        # 无场次=空表
+    hubI2.set_cast(6001, ['@A', '@人类1', '@人类2'])                # 不捎=原值不动
+    assert hubI2.views(6001)['humans'] == ['@人类1', '@人类2'], hubI2.views(6001)
+    hubI2.set_cast(6001, ['@A'], humans=[])                         # 显式空表=清
+    assert hubI2.views(6001)['humans'] == [], hubI2.views(6001)
+
+    # ── user 透镜（2026-10-11 刀G，作者拍板）：等待段不是真正的段——每个人只
+    #    看见自己的等待段，别人的整行不见（「别人不说话就当从未有过这段」）；
+    #    上帝视角豁免（看见一切等待段）；无身份连接豁免（dsh 投影窗零回归）；
+    #    未认领席只给「本场还没领身份」的人看（领过的「当然不是这个身份」，
+    #    不可见）。落库收口后席位离册，行闸自然放行照走 scope。
+    tmpG = tempfile.mkdtemp(prefix='femo-hub-lens-')
+    hubG = ProjectionHub(data_dir=tmpG)
+    hubG.actor_job_entry_put(3013, '@人类1', 'sid-1', host='web',
+                             entry_type='human', user_id='u1')     # 冻结账：u1 已领 @人类1
+    hubG.feed(3013, [
+        {'kind': 'section', 'role': 'human', 'zone': 'inplay', 'seg': 'w:s1',
+         'open': True, 'actor': '@人类1', 'targets': ['@人类1'],
+         'items': [{'kind': 'showprompt', 'text': '一号的题'},
+                   {'kind': 'prompt', 'text': '一号作答'}]},
+        {'kind': 'section', 'role': 'human', 'zone': 'inplay', 'seg': 'w:s2',
+         'open': True, 'actor': '@人类2', 'targets': ['@人类2'],
+         'items': [{'kind': 'showprompt', 'text': '二号的题'},
+                   {'kind': 'prompt', 'text': '二号作答'}]},
+    ])
+    hubG.set_waiting([
+        {'job_id': 3013, 'wait_key': 'g1', 'seg': 'w:s1', 'node': 'h1',
+         'actor': '@人类1', 'scope': ['@人类1'], 'prompt': '一号作答', 'host': 'web',
+         'out_vars': [], 'views': []},
+        {'job_id': 3013, 'wait_key': 'g2', 'seg': 'w:s2', 'node': 'h2',
+         'actor': '@人类2', 'scope': ['@人类2'], 'prompt': '二号作答', 'host': 'web',
+         'out_vars': [], 'views': []},
+    ])
+    _wkG = {s['wait_key']: s for s in hubG.current_waiting()}
+    assert _wkG['g1'].get('user') == 'u1', _wkG            # 刀C 定格账标注
+    assert _wkG['g2'].get('user') in (None, ''), _wkG      # 未认领
+
+    def _segsG(view, user=''):
+        return {r.get('seg') for r in
+                hubG.snapshot(3013, view, viewer_user=user)['rows']
+                if r.get('kind') == 'section'}
+    assert {'w:s1', 'w:s2'} <= _segsG('god', 'u1')         # 上帝豁免：全见
+    assert {'w:s1', 'w:s2'} <= _segsG('god', '')
+    assert _segsG('actor:@人类1', 'u1') == {'w:s1'}, _segsG('actor:@人类1', 'u1')
+    assert _segsG('stage', 'u1') == {'w:s1'}, _segsG('stage', 'u1')   # 别人的整行扣
+    assert _segsG('stage', 'u3') == {'w:s2'}, _segsG('stage', 'u3')   # 没领身份：无主席可见（可认领）
+    assert {'w:s1', 'w:s2'} <= _segsG('stage', '')         # 无身份连接豁免（dsh 窗零回归）
+    sG1 = _Sub(3013, 'actor:@人类1'); sG1.user = 'u1'
+    sG2 = _Sub(3013, 'god')
+    sG3 = _Sub(3013, 'stage'); sG3.user = 'u1'
+    sG4 = _Sub(3013, 'stage'); sG4.user = ''               # 无身份连接
+    for _s in (sG1, sG2, sG3, sG4):
+        hubG._subs.add(_s)
+    hubG.set_waiting(hubG.current_waiting())               # 原样重发：每订阅者现算
+    _f1 = json.loads(sG1.q.get(timeout=2))
+    assert [s['wait_key'] for s in _f1['waiting']] == ['g1'], _f1
+    _f2 = json.loads(sG2.q.get(timeout=2))
+    assert {s['wait_key'] for s in _f2['waiting']} == {'g1', 'g2'}, _f2
+    json.loads(sG3.q.get(timeout=2)); json.loads(sG4.q.get(timeout=2))
+    _rowg2 = next(r for r in hubG.snapshot(3013, 'god')['rows']
+                  if r.get('seg') == 'w:s2')
+    hubG._broadcast(3013, {'ctrl': 'row-update', 'row': dict(_rowg2)},
+                    live=False, filter_row=_rowg2)
+    time.sleep(0.2)
+    assert sG3.q.empty(), 'u1 的 stage 订阅不该收到别人的等待段行（整行扣）'
+    _jg4 = json.loads(sG4.q.get(timeout=2))                # 无身份连接照收
+    assert _jg4.get('ctrl') == 'row-update' and _jg4['row']['seg'] == 'w:s2', _jg4
+    # 认领翻转：@人类2 落到 u2 → 席位易主；u2 见自己的、u3（仍无身份）连无主席
+    # 也不可见了（「领过的当然不是这个身份」同尺：有主席后非主人不可见）
+    hubG.actor_job_entry_put(3013, '@人类2', 'sid-2', host='web',
+                             entry_type='human', user_id='u2')
+    assert hubG.refresh_waiting_users() == 1
+    assert _segsG('stage', 'u2') == {'w:s2'}, _segsG('stage', 'u2')
+    assert _segsG('stage', 'u3') == set(), _segsG('stage', 'u3')
+    assert _segsG('stage', 'u1') == {'w:s1'}, _segsG('stage', 'u1')
+    # 收口放行：g2 席位离册（交卷收麦同拍），行闸放行——台词段回来照走 scope
+    hubG.set_waiting([s for s in hubG.current_waiting()
+                      if s['wait_key'] != 'g2'])
+    assert 'w:s2' in _segsG('stage', 'u1'), _segsG('stage', 'u1')
+    for _s in (sG1, sG2, sG3, sG4):
+        hubG._subs.discard(_s)
+    # 席位 seg 对齐在段（j2731 实案修补）：同一 wait_key 世代让位后，迟到的
+    # 整表 human_wait 报无世代旧键——不得把 _seg_open 的改签冲回（否则页面
+    # seatForSeg 对不上 :gN 段行，输入框永远不亮；实案 @人类1 中招 @人类2 幸免）。
+    _bkG = hubG._books[3013]
+    hubG.feed(3013, [{'op': 'seg-open', 'kind': 'section', 'role': 'human',
+                      'zone': 'inplay', 'seg': 'w:s1:g9', 'open': True,
+                      'actor': '@人类1', 'targets': ['@人类1'],
+                      'items': [{'kind': 'showprompt', 'text': '新一号码'}]}])
+    hubG.set_waiting([dict(s, seg='w:s1') for s in hubG.current_waiting()
+                      if s['wait_key'] == 'g1'])             # 迟到的整表推送（旧键）
+    _wkG2 = {s['wait_key']: s for s in hubG.current_waiting()}
+    assert _wkG2['g1']['seg'] == 'w:s1:g9', _wkG2['g1']      # 对齐在段，不被冲回
+
+    # ── 换轴核心锁（2026-10-12「等待=席位不是段」）：人类交卷成型段实时上墙 ──
+    # human_wait 不再开段行；人交卷那一刻整段成型（开段+收口同批），成型段按
+    # scope 透视实时上墙——哪怕席位还在册（human_done 晚半拍），别的登录观者
+    # 也不得被行闸扣下（旧透镜的病：人类之间要刷新才看得见对方发言）。
+    tmpG2 = tempfile.mkdtemp(prefix='femo-hub-cutover-')
+    hubG2 = ProjectionHub(data_dir=tmpG2)
+    hubG2.actor_job_entry_put(3014, '@人类1', 'sid-a', host='web',
+                              entry_type='human', user_id='u1')
+    hubG2.actor_job_entry_put(3014, '@人类2', 'sid-b', host='web',
+                              entry_type='human', user_id='u2')
+    prG2 = EventProjector()
+    prG2.set_host('web')
+    prG2.set_waiting_sink(hubG2.set_waiting)
+    assert prG2.on_event('human_wait', {'job_id': 3014, 'node_name': '[陈述]',
+                                        'wait_key': 'c1', 'actor_name': '@人类1',
+                                        'scope': ['@人类1'], 'prompt': '一号作答',
+                                        'showprompt': '轮到一号'}) == []   # 等待不开段
+    assert not [r for r in hubG2.snapshot(3014, 'stage')['rows']
+                if r.get('kind') == 'section']       # 墙上没有等待段
+    _seatsC = hubG2.current_waiting()
+    assert len(_seatsC) == 1 and _seatsC[0]['seg'] == 'w:web:c1', _seatsC
+    assert [i['text'] for i in _seatsC[0]['head_items']] == ['轮到一号', '一号作答'], _seatsC
+    fc = prG2.on_human_input({'wait_key': 'c1', 'body': {'reply': '一号发言了'}})
+    assert [f.get('op') for f in fc] == ['seg-open', 'seg-fill'], fc
+    assert hubG2.feed(3014, fc)['appended'] == 1      # 成型段一行落账
+    _rowsC = {r.get('seg'): r for r in hubG2.snapshot(3014, 'stage')['rows']
+              if r.get('kind') == 'section'}
+    assert set(_rowsC) == {'w:web:c1'}, _rowsC
+    assert [i['text'] for i in _rowsC['w:web:c1']['items'] if i.get('kind') == 'say'] \
+        == ['一号发言了'], _rowsC
+    # 成型段的广播：登录别人（u2）的 stage 订阅在交卷半拍（席位仍在册）就收到
+    # row-update——心搏闸只扣「纯等待形状」的在册段，成型段放行照走 scope。
+    subA = _Sub(3014, 'actor:@人类1'); subA.user = 'u1'
+    subB = _Sub(3014, 'stage'); subB.user = 'u2'
+    subC = _Sub(3014, 'stage'); subC.user = ''        # 无身份连接
+    for _s in (subA, subB, subC):
+        hubG2._subs.add(_s)
+    _rowC = _rowsC['w:web:c1']
+    hubG2._broadcast(3014, {'ctrl': 'row-update', 'row': dict(_rowC)},
+                     live=False, filter_row=dict(_rowC))
+    _fa = json.loads(subA.q.get(timeout=2))
+    assert _fa['row']['seg'] == 'w:web:c1' \
+        and _fa['row']['items'][-1]['text'] == '一号发言了', _fa
+    _fb = json.loads(subB.q.get(timeout=2))
+    assert _fb['row']['seg'] == 'w:web:c1', _fb       # u2 实时收到：要刷新才看见的病钉死
+    _fcmsg = json.loads(subC.q.get(timeout=2))
+    assert _fcmsg['row']['seg'] == 'w:web:c1', _fcmsg
+    for _s in (subA, subB, subC):
+        hubG2._subs.discard(_s)
+    # 收麦：席位离册，等待帧空表（页面上各人的输入卡随之消失）
+    prG2.on_event('human_done', {'job_id': 3014, 'wait_key': 'c1'})
+    assert hubG2.current_waiting() == []
+
+    # ── 人类显示名（2026-10-11 刀H，用户拍板）：「人类席的 actor name 还是
+    #    actor name，但后面应该有括号里是显示名」——读时叠加（账本恒裸名）、
+    #    认领与改名即时生效、席位展示字段 actor_display 同源。
+    tmpH = tempfile.mkdtemp(prefix='femo-hub-disp-')
+    hubH = ProjectionHub(data_dir=tmpH)
+    _usersH = {'maomao': '小猫'}            # 替身 users 表
+    _writesH = []
+    hubH.set_user_writer(lambda uid, nm: _writesH.append((uid, nm)))
+    hubH.set_user_name_of(lambda uid: _usersH.get(str(uid), ''))
+    hubH.user_login('dev-H', 'maomao', '小猫')               # 登录落账口被调
+    assert _writesH == [('maomao', '小猫')], _writesH
+    hubH.actor_job_entry_put(4002, '@人类1', 'maomao', host='web',
+                             entry_type='human', user_id='maomao')
+    hubH.feed(4002, [
+        {'op': 'seg-open', 'kind': 'section', 'role': 'human', 'zone': 'inplay',
+         'seg': 'w:4002:human_a_1', 'open': True, 'actor': '@人类1',
+         'targets': ['@人类1'], 'items': [{'kind': 'showprompt', 'text': '请发言'}]},
+    ])
+    _rowH = next(r for r in hubH.snapshot(4002, 'stage')['rows']
+                 if r.get('kind') == 'section')
+    assert _rowH.get('actor') == '@人类1（小猫）', _rowH.get('actor')   # 读时叠显示名
+    assert [it['text'] for it in _rowH.get('items') or []
+            if it.get('kind') == 'name'] == ['@人类1（小猫）'], _rowH.get('items')
+    _rawH = next(r for r in hubH._books[4002].rows if r.get('kind') == 'section')
+    assert _rawH.get('actor') == '@人类1', _rawH.get('actor')          # 账本恒裸名
+    hubH.set_waiting([{'job_id': 4002, 'wait_key': 'human_a_1',
+                       'seg': 'w:4002:human_a_1', 'node': 'a', 'actor': '@人类1',
+                       'scope': [], 'prompt': '', 'host': 'web',
+                       'out_vars': [], 'views': []}])
+    _seatH = next(iter(hubH._waiting.values()))
+    assert _seatH.get('user') == 'maomao' \
+        and _seatH.get('actor_display') == '@人类1（小猫）', _seatH
+    _usersH['maomao'] = '大猫'                                # 改名（users 表变）
+    hubH.user_login('dev-H', 'maomao', '大猫')                # 登记拍 → 缓存失效
+    _rowH2 = next(r for r in hubH.snapshot(4002, 'stage')['rows']
+                  if r.get('kind') == 'section')
+    assert _rowH2.get('actor') == '@人类1（大猫）', _rowH2.get('actor')
 
     print('projection_hub selftest ok  (dir=%s)' % tmp)
 

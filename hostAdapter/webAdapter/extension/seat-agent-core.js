@@ -194,7 +194,7 @@
           setBusy(false);
           return;
         }
-        gateResult = { thinking: String(d.thinking ?? ''), content: String(d.content ?? ''), finished: Boolean(d.finished), at: Date.now() };
+        gateResult = { thinking: String(d.thinking ?? ''), content: String(d.content ?? ''), finished: Boolean(d.finished), at: Date.now(), dedupDropped: Number(d.dedupDropped ?? 0) };
         const diag = Array.isArray(d.diagKeys) ? `；诊断：${d.diagKeys.slice(0, 6).join('；')}` : '';
         seatLog(`网络闸：流收话（FINISHED=${gateResult.finished}；思考 ${gateResult.thinking.length} 字 / 正文 ${gateResult.content.length} 字${diag}）`);
         netActive = false;
@@ -431,6 +431,7 @@
       const reply = reconcileWithDom((gate?.content || '').trim());
       if (!reply) return;
       const thinking = (gate?.thinking || '').trim();
+      if (gate?.dedupDropped) seatLog(`网络闸去重：本回合吞掉双路重影 ${gate.dedupDropped} 字（2026-10-13 全文翻倍闸）`);
       inflight = null; // 消费掉回合：runDeliver 的轮询醒来见人去楼空即退（所有权守卫）
       cancelSendRetry?.(); // 交卷了：同单的焦点重试撤掉，别再把话发一遍
       seatLog(`回复结束（${gate ? 'net直报' : 'dom直报'}），正文 ${reply.length} 字${thinking ? ` / 思考 ${thinking.length} 字` : ''}`);

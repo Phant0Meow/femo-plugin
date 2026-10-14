@@ -193,9 +193,14 @@ export function createEngineClient({ base = '', relay = '', fetchImpl = fetch, e
       return cmd('job_pause', { job_id: Number(jobId) });
     },
 
-    /** 续跑：档案里的剧本原文快照由调用方给（三步走的第三步）。 */
+    /** 续跑：档案里的剧本原文快照由调用方给（三步走的第三步）。
+     *  host_ai_backend 恒 true（2026-10-12 实案定罪）：缺了它引擎按直连模式
+     *  构造 Runner，首个 AI 节点没 API key 当场炸挂起（flow_paused node_pause
+     *  「直连模式未检测到任何 API Key」）——画布续的是宿主开的场，AI 派工
+     *  归各家宿主席，与投影中心/dsh 续跑同款语义。 */
     async resume(jobId, femoText) {
-      return cmd('job_resume', { job_id: Number(jobId), femo: String(femoText ?? '') });
+      return cmd('job_resume', { job_id: Number(jobId), femo: String(femoText ?? ''),
+                                 host_ai_backend: true });
     },
 
     /** 人类席交卷：信封词汇唯一出处=公共层 speech-core——人类席 {chat_text, variables?}。 */

@@ -12,7 +12,9 @@ Block 清单（2026-09-13 上下文 JSON 化后按模式分集）：
     user_info     — 用户信息
     memory        — 记忆检索结果
     context       — 对话历史上下文（JSON：发言条目列表，每条
-                    soul_id / soul_name / steps[]；steps 为逐轮轨迹——
+                    actor / soul_name / steps[]（2026-10-11 刀H：actor=剧本
+                    角色名，soul_name 位=AI 的 soul 名 / 人类的绑定 user 显示名，
+                    soul id 不进上下文）；steps 为逐轮轨迹——
                     dialog 行单轮 {"response"}，AI 行按 react 轮展开每轮
                     {cot?, tool_call?, tool_result?, response?}，键存在性 =
                     VISIBILITY 常量裁决；节点提醒行带 showprompt:true）
@@ -105,10 +107,15 @@ def _load_file_or_text(value: str, base_dir: str = "") -> str:
 
 
 def _collect_system_blocks(blocks: Dict[str, Any], meta: dict, base_dir: str,
-                           actor_info: Optional[dict]) -> None:
+                           actor_info: Optional[dict],
+                           job_users: Optional[List[str]] = None) -> None:
     """system 层四块（basic_safety / basic_output / soul / user_info）——
     仅 full 模式（含 FFTI 首次）随包；incremental 省略（宿主首轮已喂，
-    窗口复读纯属浪费）。原地写入 blocks。"""
+    窗口复读纯属浪费）。原地写入 blocks。
+
+    user_info（2026-10-11 双user 刀B）：从运行时 user 登记账拼——本场登记的
+    人类 user 名单（name/profile 查 users 表）。meta.owner 已退役（剧本不写
+    user），这里不再读 owner。"""
     # ── 1. basic_safety ──
     safety = meta.get('system_safety', '')
     blocks['basic_safety'] = _load_file_or_text(safety, base_dir)
@@ -129,16 +136,14 @@ def _collect_system_blocks(blocks: Dict[str, Any], meta: dict, base_dir: str,
         except Exception as e:
             print(f"[block_collector] ⚠️ 加载 soul 失败: {e}")
 
-    # ── 4. user_info（FEMO脚本 owner 信息） ──
+    # ── 4. user_info（运行时 user 登记账——双user 刀B）──
     blocks['user_info'] = ""
-    owners = meta.get('owner', [])
-    if owners:
-        if not isinstance(owners, list):
-            owners = [owners]
+    users = [str(u) for u in (job_users or []) if str(u or '').strip()]
+    if users:
         profiles = []
         try:
             from femoCompiler.db_utils import get_user_by_id
-            for uid in owners:
+            for uid in users:
                 user = get_user_by_id(uid)
                 if user:
                     print(f"[block_collector] 👤 用户: id={uid}, 名字={user.get('user_name', '')}, user_id={user.get('user_id', '')}")
@@ -168,6 +173,7 @@ def collect_blocks(
     base_dir: str = ".",
     evaluator=None,
     context_mode: str = MODE_FULL,
+    job_users: List[str] = None,
 ) -> Dict[str, str]:
     """
     收集所有 prompt block，返回字典。
@@ -196,9 +202,11 @@ def collect_blocks(
                       memory, context(JSON), showprompt, prompt, _actor_info
         incremental（FFTI 之后）：memory, context(增量窗口 JSON), showprompt,
                       prompt, _actor_info（省 system 层）
-        context 的 JSON 形态：发言条目列表，每条 {"soul_id", "soul_name",
-        "steps": [...]}——steps 逐轮轨迹，每轮 {cot?, tool_call?,
-        tool_result?, response?}（键存在性 = VISIBILITY 常量）。
+        context 的 JSON 形态（2026-10-11 刀H 改条目）：发言条目列表，每条
+        {"actor", "soul_name", "steps": [...]}——actor=剧本角色名，soul_name
+        位=AI 的 soul 名 / 人类的绑定 user 显示名（soul id 不进上下文）；
+        steps 逐轮轨迹，每轮 {cot?, tool_call?, tool_result?, response?}
+        （键存在性 = VISIBILITY 常量）。
     """
     blocks = {}
 
@@ -212,7 +220,7 @@ def collect_blocks(
           f"（{'含' if include_system else '省'} system 层）")
 
     if include_system:
-        _collect_system_blocks(blocks, meta, base_dir, actor_info)
+        _collect_system_blocks(blocks, meta, base_dir, actor_info, job_users=job_users)
 
     # ── 5. memory ──
     blocks['memory'] = ""
@@ -328,20 +336,9 @@ def collect_blocks(
                 pass
     if not user_name:
         # 如果 actor_info 中没有 user 字段，说明 prompt 来自FEMO脚本，使用 [提醒]
-        if not actor_info or 'user' not in actor_info:
-            user_name = '[节点提醒]'
-        elif meta.get('owner'):
-            owner_id = meta['owner'][0] if isinstance(meta['owner'], list) else meta['owner']
-            if isinstance(owner_id, str) and owner_id.startswith('femo-'):
-                user_name = '[节点提醒]'
-            else:
-                try:
-                    from femoCompiler.db_utils import get_user_by_id
-                    user = get_user_by_id(str(owner_id))
-                    if user:
-                        user_name = user.get('user_name', str(owner_id))
-                except:
-                    pass
+        # （2026-10-11 双user 刀B：meta.owner 已退役，owner 查库兜底拆除——
+        # prompt 标签只认 actor_info 自带的 user 或 [节点提醒]）
+        user_name = '[节点提醒]'
     if user_name:
         blocks['prompt'] = f"{user_name}：\n{prompt_text}"
     else:

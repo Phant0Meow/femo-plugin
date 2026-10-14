@@ -11,6 +11,12 @@
  * 的帧带该段全文（覆盖不叠加）。顶层 status==='finish' = 生成结束。
  *
  * api 探针保留（同 deepseek 包的理由）：上游换格式/换接口，一次下发就能取证。
+ *
+ * 2026-10-13 帧级取证仪表（纯记账不改收话）：j2735_44 账本文本=「多版结尾拼
+ * 接 + tool call 语法（task_plan/proc_ranker）漏入正文」，而座席侧单流单交卷
+ * 无异常痕迹——本解析器只按 logic_id 攒、text 段无条件全拼，若上游一轮发多个
+ * 正文段（重写稿/工具段带 text 字段）就会被静默拼进话。仪表：流头/流尾原文、
+ * 段登记（id/type/字数/finish/尾40字）、帧型直方图，收流终点一次性倒账。
  */
 (() => {
   if (window.__webNetGate) return; // 脚本被重复注入时静默退出
@@ -38,11 +44,50 @@
     const parts = new Map(); // logic_id → {type:'think'|'text', text, done}
     const order = [];
     let finished = false;
+    // ── 取证仪表（纯记账）：gate-log 通道走座席日志进服务日志 ──
+    const stats = { frames: 0, partFrames: 0, shapes: {}, samples: {} };
+    let rawHead = '';
+    let rawTail = '';
+    let dumped = false;
+    const log = (tag, text) => {
+      const s = String(text ?? '');
+      if (!s) return;
+      for (let i = 0; i < s.length; i += 340) {
+        emit({ phase: 'gate-log', line: tag + (i > 0 ? '…续' + (Math.floor(i / 340) + 1) : '') + ': ' + s.slice(i, i + 340), ts: Date.now() });
+      }
+    };
+    function note(shape, obj) {
+      stats.shapes[shape] = (stats.shapes[shape] ?? 0) + 1;
+      if (!stats.samples[shape] && Object.keys(stats.samples).length < 12) {
+        try { stats.samples[shape] = (JSON.stringify(obj) ?? 'null').slice(0, 240); } catch { stats.samples[shape] = '(不可序列化)'; }
+      }
+    }
+    function dumpForensics() {
+      if (dumped) return;
+      dumped = true;
+      log('流头取证', rawHead || '(空)');
+      log('流尾取证', rawTail || '(空)');
+      for (const [idx, key] of order.entries()) {
+        const r = parts.get(key);
+        log('段登记', '#' + (idx + 1) + ' id=' + key + ' type=' + r.type + ' 字数=' + r.text.length + ' finish=' + r.done + ' 尾40字=' + JSON.stringify(r.text.slice(-40)));
+      }
+      const hist = Object.entries(stats.shapes).sort((a, b) => b[1] - a[1]).map(([k, n]) => k + '×' + n).join('；');
+      log('帧型直方图', '共 ' + stats.frames + ' 帧 / ' + stats.partFrames + ' 帧带 parts：' + (hist || '(无)'));
+      for (const [shape, sample] of Object.entries(stats.samples)) log('样本[' + shape + ']', sample);
+    }
     function handleObj(obj) {
+      stats.frames += 1;
+      const j = (() => { try { return JSON.stringify(obj) ?? ''; } catch { return ''; } })();
+      if (j) {
+        if (rawHead.length < 2500) rawHead += (rawHead ? '\n' : '') + j.slice(0, 2500 - rawHead.length);
+        rawTail = (rawTail + '\n' + j).slice(-1500);
+      }
       if (obj && Array.isArray(obj.parts)) {
+        stats.partFrames += 1;
         for (const p of obj.parts) {
           const key = p?.logic_id || p?.id || '';
-          if (!key) continue;
+          if (!key) { note('part无id', p); continue; }
+          if (!parts.has(key)) note('新段登记', { key, status: p?.status, contentTypes: (p?.content ?? []).map(c => c?.type) });
           if (!parts.has(key)) {
             parts.set(key, { type: 'think', text: '', done: false });
             order.push(key);
@@ -51,15 +96,22 @@
           const done = p?.status === 'finish';
           for (const c of (Array.isArray(p?.content) ? p.content : [])) {
             if (c?.type === 'think' && typeof c.think === 'string') {
+              note(done ? 'think覆盖帧' : 'think增量帧', { key: key.slice(-8), len: c.think.length });
               rec.text = done ? c.think : rec.text + c.think;
             } else if (c?.type === 'text' && typeof c.text === 'string') {
+              note(done ? 'text覆盖帧(id=' + key.slice(-8) + ')' : 'text增量帧(id=' + key.slice(-8) + ')', { key: key.slice(-8), len: c.text.length, 头60: c.text.slice(0, 60) });
               rec.type = 'text';
               rec.text = done ? c.text : rec.text + c.text;
+            } else if (c?.type === 'tool_calls') {
+              note('tool_calls帧', { key: key.slice(-8) });
+            } else {
+              note('未知内容型(' + (c?.type ?? '?') + ')(id=' + key.slice(-8) + ')', { key: key.slice(-8), c });
             }
-            // type:tool_calls（内部 finish 信号等）不进话
           }
           if (done) rec.done = true;
         }
+      } else {
+        note(obj?.status === 'finish' ? '顶层finish帧' : '无parts帧', obj);
       }
       if (obj?.status === 'finish') finished = true;
     }
@@ -68,6 +120,18 @@
       get thinking() { return byType('think'); },
       get content() { return byType('text'); },
       get finished() { return finished; },
+      get dumpForensics() { return dumpForensics; },
+      feedRaw(raw) {
+        // 原始 SSE 行头尾留痕（进 JSON.parse 之前的真原文）
+        const s = String(raw ?? '');
+        if (!s) return;
+        const dl = s.split('\n').filter(l => l.startsWith('data:'));
+        if (dl.length) {
+          const one = dl.map(l => l.slice(0, 400)).join('\n');
+          if (rawHead.length < 2500) rawHead += (rawHead ? '\n' : '') + one.slice(0, 2500 - rawHead.length);
+          rawTail = (rawTail + '\n' + dl[dl.length - 1].slice(0, 400)).slice(-1500);
+        }
+      },
       feedLine(line) {
         const t = line.trim();
         if (!t.startsWith('data:')) return;
@@ -119,6 +183,7 @@
             .pipeThrough(new TextDecoderStream())
             .pipeTo(new WritableStream({
               write(chunk) {
+                parser.feedRaw(chunk);
                 buf += chunk;
                 let idx;
                 while ((idx = buf.indexOf('\n')) >= 0) { // 跨 chunk 缓冲：一行可能被拆在两片里
@@ -129,10 +194,14 @@
               },
               close() {
                 if (buf.trim()) parser.feedLine(buf);
+                try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
                 emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
               },
             }))
-            .catch(() => emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() }));
+            .catch(() => {
+              try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
+              emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
+            });
           // 把留给自己页面的那份原样还回去（status/headers 保真）
           return new Response(keep, { status: res.status, statusText: res.statusText, headers: res.headers });
         }
@@ -172,7 +241,9 @@
           try {
             const text = xhr.responseText ?? '';
             if (text.length <= lastLen) return;
-            buf += text.slice(lastLen);
+            const fresh = text.slice(lastLen);
+            parser.feedRaw(fresh);
+            buf += fresh;
             lastLen = text.length;
             let idx;
             while ((idx = buf.indexOf('\n')) >= 0) { parser.feedLine(buf.slice(0, idx)); buf = buf.slice(idx + 1); }
@@ -181,6 +252,7 @@
         });
         xhr.addEventListener('loadend', () => {
           if (buf.trim()) parser.feedLine(buf);
+          try { parser.dumpForensics(); } catch { /* 仪表不干扰收话 */ }
           emit({ phase: 'completed', thinking: parser.thinking, content: parser.content, finished: parser.finished, ts: Date.now() });
         });
       }

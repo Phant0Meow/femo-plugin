@@ -111,3 +111,17 @@ export async function preferencesView(femoRoot, scope = 'all') {
     return { bindings: {}, hosts: {} };
   }
 }
+
+/** Job 演员定格账读取（2026-10-10「mailbox 认演员」）：{actor(@全名): {sid,
+ *  host}}。与 cast 定格账同构（开演誊写、演出中冻结）。旧 hub 无此路由时
+ *  返回空对象，调用方回落 cast 老路。 */
+export async function readJobActorCast(femoRoot, jobId) {
+  try {
+    const data = await castGet(femoRoot, `/cast-actor?job=${Number(jobId)}`);
+    return (data !== null && typeof data === 'object' && data.cast !== null && typeof data.cast === 'object')
+      ? data.cast
+      : {};
+  } catch {
+    return {};
+  }
+}

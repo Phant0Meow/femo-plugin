@@ -115,6 +115,7 @@ try {
   const rep = await post('/extension/report', { type: 'busy', sessionId: REF, busy: true });
   assertEq(rep.json.handled, true, 'busy 上行受理');
 
+
   // ── 别家宿主绑定的灵魂：本场由 web 开、事件流全量送到 web，但信按设计留驿站等
   //    对方自取——web 一步都不许动（不派工、不弹提醒横条）。2026-10-06 用户实报：
   //    贴顶横条写「ai7 绑定的网页没能自动唤醒（Cannot access 'sid' before
@@ -200,6 +201,34 @@ try {
   assertEq(deny.status, 400, '围栏拒绝 .. 越界');
   const forget1 = await post('/api/femo-files/forget', { path: save1.json.path });
   assertEq(forget1.json.removed, true, '/api/femo-files/forget 移除');
+
+  // ── 演员绑定链路（2026-10-10）：正身=hub actor-preferences，键=@actor 全名；
+  //    校验口径与灵魂不同（用户拍板「以 femo 脚本为先」）：绑了剧本里没有的
+  //    演员=报错拦下；少绑=warning 不拦（点名 actorCheck.warnings）。 ─────────
+  const actorScript = `meta:\n  name: 演员冒烟\nactors:\n  ai @AI1 = soul:${soulId}\n  human @玩家1 =\nmainflow:\n  - say @AI1: "hi"\n`;
+  const mountR = await post('/tools/femo_mount', { femo_text: actorScript });
+  assertEq(mountR.json.mounted, true, '挂载带演员表的冒烟剧本');
+  const noAt = await post('/seats/actor-bind', { sessionId: REF, actor: 'AI1' });
+  assertEq(noAt.status, 400, '不带 @ 的演员名当场拦（@ 是名字的一部分）');
+  const ghost = await post('/seats/actor-bind', { sessionId: REF, actor: '@幽灵' });
+  assertEq(ghost.status, 404, '绑剧本里没有的演员=报错拦下');
+  const abind = await post('/seats/actor-bind', { sessionId: REF, actor: '@AI1' });
+  assertEq(abind.json.ok, true, '绑演员 @AI1（hub 正身账）');
+  assertEq(abind.json.hub, true, '演员绑定写进 hub 正身账');
+  const seatsA = await (await fetch(`${BASE}/seats`)).json();
+  assertEq(seatsA.seats[0].actor, '@AI1', '席位展示镜像带演员（@ 全名照抄）');
+  const at1 = await post('/seats/attendance', {});
+  assertEq(at1.json.actorCheck.errors.length, 0, '点名：多绑为零');
+  assertOk(at1.json.actorCheck.warnings.some(w => w.includes('@玩家1')), '点名：少绑 @玩家1 出 warning');
+  const ahub = await fetch(`http://127.0.0.1:${projPort}/sessions/actor-preferences`).then(r => r.json());
+  assertEq(ahub.bindings['@AI1']?.type, 'ai', 'hub 账：type=ai（本宿主会话绑定）');
+  const aunbind = await post('/seats/actor-bind', { sessionId: REF, actor: '' });
+  assertEq(aunbind.json.ok, true, '解绑演员');
+  const seatsA2 = await (await fetch(`${BASE}/seats`)).json();
+  assertOk(!seatsA2.seats[0].actor, '解绑后展示镜像清空');
+
+
+
 
   console.log('SMOKE OK');
 } catch (e) {

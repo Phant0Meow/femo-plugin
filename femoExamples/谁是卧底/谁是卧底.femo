@@ -19,7 +19,7 @@ actors:
   ai @看图梗 = soul:vision_terrier
   ai @出题官 = soul:uc_quizmaster
   ai @铲屎官 = source:main
-  human @猫猫 = soul:human, source:0
+  human @猫猫 = soul:human
 
 code:
   u = file:"undercover_utils.py"

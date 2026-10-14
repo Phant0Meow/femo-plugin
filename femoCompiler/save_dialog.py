@@ -12,21 +12,36 @@ import queue
 import json
 import time
 
-def _build_scope(action_scope, actor_info, meta_owner, raw_action_scope=None):
+def _build_scope(action_scope, actor_info, job_users, raw_action_scope=None):
     """
-    构建最终的 user_scope 和 soul_scope。
-    自动注入发言者自己和 meta.owner，去重，删除 0。
+    构建最终的 user_scope、soul_scope 和 actor_scope。
+
+    user_scope（2026-10-11 双user 刀B 定稿口径）：**参与权**——哪个人类用户
+    拥有或参与了这段记录。每一行都抄当前 Job 登记的全部人类 user（job_users，
+    运行时登记账直抄），不再注入 meta.owner（剧本不写 user，owner 已退役）。
+    戏内可见性归 actor_scope 和 soul_scope，不归它。
+
+    actor_scope（2026-10-11 双user 刀A）：scope 表达式展开出的 @actor 名单，
+    存法与 soul_scope 同构——剧本 scope 写了谁就存谁；发言者自己恒注入（自己
+    说的话自己永远可见）；scope: self → actor_scope 只写发言者自己（作者拍板
+    「actor scope 和 soul scope 里面，就写他自己就好了」）。
 
     raw_action_scope: action 的原始 scope 字符串（未解析）。仅用于 scope: self
     保留字段判定（2026-08-31 猫猫拍板）：显式写了 self → 走下面同一条"注入发言
-    者自己+meta.owner"路径。判定基于原始字符串、独立于 action_scope 是否为空——
-    空 scope 的语义之后要改，self 的语义不能绑在"空"上面（self≠空，self=显式
-    只给自己+owner）。不传（None）时行为与旧版完全一致。
+    者自己"路径。判定基于原始字符串、独立于 action_scope 是否为空。
+    不传（None）时行为与旧版完全一致。
     """
     if raw_action_scope is not None and str(raw_action_scope).strip().lower() == 'self':
-        action_scope = ([], [])
+        action_scope = ([], [], [])
     user_scope = [str(x) for x in action_scope[0]] if action_scope else []
     soul_scope = [str(x) for x in action_scope[1]] if action_scope else []
+    actor_scope = [str(x) for x in action_scope[2]] if action_scope else []
+
+    # user_scope=全场登记 user（参与权，2026-10-11 拍板：所有行都抄）
+    for uid in (job_users or []):
+        uid_str = str(uid)
+        if uid_str and uid_str not in user_scope:
+            user_scope.append(uid_str)
 
     # 注入发言者自己（字符串）
     if 'user' in actor_info:
@@ -37,26 +52,28 @@ def _build_scope(action_scope, actor_info, meta_owner, raw_action_scope=None):
         sid = str(actor_info['soul'])
         if sid not in soul_scope:
             soul_scope.append(sid)
-
-    # 注入 meta.owner（保持字符串）
-    for uid in (meta_owner or []):
-        uid_str = str(uid)
-        if uid_str not in user_scope:
-            user_scope.append(uid_str)
+    if actor_info.get('actor'):
+        # @ 纪律：声明表正身原样照抄，不摘也不加。
+        actor_tag = str(actor_info['actor'])
+        if actor_tag not in actor_scope:
+            actor_scope.append(actor_tag)
 
     # 删除无效值（空字符串、'0' 等）
     user_scope = [x for x in user_scope if x and x != '0']
     soul_scope = [x for x in soul_scope if x and x != '0']
+    actor_scope = [x for x in actor_scope if x and x != '0']
 
     # 去重排序
     user_scope = sorted(set(user_scope))
     soul_scope = sorted(set(soul_scope))
+    actor_scope = sorted(set(actor_scope))
 
-    return user_scope, soul_scope
-    
-    
+    return user_scope, soul_scope, actor_scope
+
+
 def _do_insert_dialog(session_id, turn_id, oratio_idx, user_prompt, user_id, soul_id,
-                      user_scope, soul_scope, work_mode="chat", **kwargs):
+                      user_scope, soul_scope, actor: str = '', work_mode="chat",
+                      actor_scope=None, **kwargs):
     from femoCompiler.db_utils import _get_conn
     conn = _get_conn()
     try:
@@ -66,15 +83,17 @@ def _do_insert_dialog(session_id, turn_id, oratio_idx, user_prompt, user_id, sou
         conn.execute("""
             INSERT INTO dialog
             (session_id, turn_id, oratio_idx, user_prompt, user_id, soul_id,
-             user_scope, soul_scope, work_mode, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             actor, user_scope, soul_scope, actor_scope, work_mode, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             session_id, turn_id, oratio_idx,
             user_prompt,
             json.dumps([str(x) for x in user_id]) if isinstance(user_id, list) else (str(user_id) if user_id else '[]'),
             soul_id or '',
+            str(actor or ''),
             json.dumps([str(x) for x in (user_scope or [])]),
             json.dumps([str(x) for x in (soul_scope or [])]),
+            json.dumps([str(x) for x in (actor_scope or [])]),
             work_mode,
             int(time.time()),
         ))
@@ -114,13 +133,17 @@ def _do_insert_dialog(session_id, turn_id, oratio_idx, user_prompt, user_id, sou
         
 
 
-def save_human_turn(session_id, turn_id, oratio_idx, user_input, actor_info, meta_owner,
+def save_human_turn(session_id, turn_id, oratio_idx, user_input, actor_info, job_users,
                     action_scope=None, is_node_prompt=False, femo_id: str = '', prompt_type='prompt',
                     raw_action_scope=None):
     """
-    将人类发言或节点 prompt 入队（后台线程写入数据库）
-    """
-    user_scope, soul_scope = _build_scope(action_scope, actor_info, meta_owner, raw_action_scope)
+    将人类发言或节点 prompt 入队（后台线程写入数据库）。
+
+    actor 列（2026-10-10 双人类落库加固）：本口只落幕后行——节点 prompt 与
+    notice（is_node_prompt=True 两种调用，全仓仅此两处），幕后行的发言者
+    统一记 'femo'（用户拍板），由本函数内强制、调用方传不传都一样——
+    单一事实源防漂移。真执行者发言走 save_human_finish（带 actor 参数）。"""
+    user_scope, soul_scope, actor_scope = _build_scope(action_scope, actor_info, job_users, raw_action_scope)
     # 构建 user_id 列表
     if is_node_prompt and femo_id:
         if prompt_type == 'showprompt':
@@ -133,6 +156,7 @@ def save_human_turn(session_id, turn_id, oratio_idx, user_input, actor_info, met
         user_id_list = [str(raw_user)] if raw_user else []
         #print(f"[DEBUG save_human_turn] normal mode, raw_user={raw_user!r}, user_id_list={user_id_list}")
     soul_id = str(actor_info['soul']) if actor_info.get('soul') and not is_node_prompt else ''
+    actor = 'femo' if is_node_prompt else ''
 
 
     event = save_queue.enqueue_human(
@@ -142,8 +166,10 @@ def save_human_turn(session_id, turn_id, oratio_idx, user_input, actor_info, met
         user_prompt=user_input,
         user_id=user_id_list,
         soul_id=soul_id,
+        actor=actor,
         user_scope=user_scope,
         soul_scope=soul_scope,
+        actor_scope=actor_scope,
     )
     print(f"[SaveDialog] 💬 节点/人类发言已入队: session={session_id}, turn={turn_id}, oratio={oratio_idx}")
     return event
@@ -196,43 +222,51 @@ def _do_insert_group(session_id, entries):
             if kind == 'dialog_show':
                 conn.execute("""INSERT INTO dialog
                     (session_id, turn_id, oratio_idx, user_prompt, user_id, soul_id,
-                     user_scope, soul_scope, work_mode, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     actor, user_scope, soul_scope, actor_scope, work_mode, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (session_id, e['turn_id'], e['oratio_idx'], e['text'],
                      json.dumps([f"femoshow-{e['femo_id']}"]), '',
+                     e.get('actor', ''),
                      json.dumps([str(x) for x in (e['user_scope'] or [])]),
                      json.dumps([str(x) for x in (e['soul_scope'] or [])]),
+                     json.dumps([str(x) for x in (e['actor_scope'] or [])]),
                      'chat', ts))
             elif kind == 'human_input':
                 conn.execute("""INSERT INTO dialog
                     (session_id, turn_id, oratio_idx, user_prompt, user_id, soul_id,
-                     user_scope, soul_scope, work_mode, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     actor, user_scope, soul_scope, actor_scope, work_mode, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (session_id, e['turn_id'], e['oratio_idx'], e['text'],
                      json.dumps([str(e['user_id'])]) if e['user_id'] else '[]',
                      e['soul_id'] or '',
+                     e.get('actor', ''),
                      json.dumps([str(x) for x in (e['user_scope'] or [])]),
                      json.dumps([str(x) for x in (e['soul_scope'] or [])]),
+                     json.dumps([str(x) for x in (e['actor_scope'] or [])]),
                      'chat', ts))
             elif kind == 'node_prompt':
                 conn.execute("""INSERT INTO dialog
                     (session_id, turn_id, oratio_idx, user_prompt, user_id, soul_id,
-                     user_scope, soul_scope, work_mode, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     actor, user_scope, soul_scope, actor_scope, work_mode, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (session_id, e['turn_id'], e['oratio_idx'], e['text'],
                      json.dumps([f"femo-{e['femo_id']}"]), '',
+                     e.get('actor', ''),
                      json.dumps([str(x) for x in (e['user_scope'] or [])]),
                      json.dumps([str(x) for x in (e['soul_scope'] or [])]),
+                     json.dumps([str(x) for x in (e['actor_scope'] or [])]),
                      'chat', ts))
             elif kind == 'ai_step':
                 conn.execute("""INSERT INTO react_steps
                     (session_id, turn_id, step_idx, timestamp, response, soul_id,
-                     user_scope, soul_scope, cot, model_id, tool_call, tool_result)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     actor, user_scope, soul_scope, actor_scope, cot, model_id, tool_call, tool_result)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (session_id, e['turn_id'], e['step_idx'], ts, e['response'],
                      e['soul_id'] or '',
+                     e.get('actor', ''),
                      json.dumps([str(x) for x in (e['user_scope'] or [])]),
                      json.dumps([str(x) for x in (e['soul_scope'] or [])]),
+                     json.dumps([str(x) for x in (e['actor_scope'] or [])]),
                      e.get('cot', ''), e.get('model_id', ''),
                      e.get('tool_call', ''), e.get('tool_result', '')))
             else:
@@ -245,9 +279,9 @@ def _do_insert_group(session_id, entries):
         conn.close()
 
 
-def save_ai_finish(session_id, turn_id, showprompt, steps, actor_info, meta_owner,
+def save_ai_finish(session_id, turn_id, showprompt, steps, actor_info, job_users,
                    action_scope=None, femo_id="unknown", model_id="", raw_action_scope=None,
-                   node_prompt=None):
+                   node_prompt=None, actor=''):
     """AI 节点收尾合写（2026-08-29 转写分离配套；2026-09-27 收卷一拍）：prompt、
     showprompt 与全部 react step 行同一事务落库——要不然都有，要不然都没有，
     消灭半行。turn 号由调用方在收卷时刻现取（永远新鲜）：并行分支在等待 LLM 的
@@ -259,18 +293,25 @@ def save_ai_finish(session_id, turn_id, showprompt, steps, actor_info, meta_owne
     空 steps 回退为单空 react 行（与旧行为对齐）。
     node_prompt: 渲染后的节点 prompt 文本（None/空 = 无 prompt）——收卷一拍随
     发言落库，不再于节点开始时提前落。
-    model_id: 模型标识（可空，落库 react_steps.model_id 列）。"""
-    user_scope, soul_scope = _build_scope(action_scope, actor_info, meta_owner, raw_action_scope)
+    model_id: 模型标识（可空，落库 react_steps.model_id 列）。
+    actor: 执行者角色名（2026-10-10，带 @ 或空；只落**发言行**——用户拍板：
+    AI 台词记执行者，随同的 prompt/show 行是脚本幕后/旁白、actor 记 'femo'；
+    缺省空=老调用方/无执行者极简形态）。"""
+    user_scope, soul_scope, actor_scope = _build_scope(action_scope, actor_info, job_users, raw_action_scope)
     soul_id = str(actor_info['soul']) if actor_info.get('soul') else ''
     entries = []
     if node_prompt:
         entries.append({'kind': 'node_prompt', 'turn_id': turn_id, 'oratio_idx': 0,
                         'text': node_prompt, 'femo_id': femo_id,
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'actor': 'femo',
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     if showprompt:
         entries.append({'kind': 'dialog_show', 'turn_id': turn_id, 'oratio_idx': 1,
                         'text': showprompt, 'femo_id': femo_id,
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'actor': 'femo',
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     if not steps:
         steps = [{'step': 0, 'cot': '', 'reply': '', 'toolCall': '', 'toolResult': ''}]
     for idx, s in enumerate(steps):
@@ -279,40 +320,50 @@ def save_ai_finish(session_id, turn_id, showprompt, steps, actor_info, meta_owne
         entries.append({'kind': 'ai_step', 'turn_id': turn_id,
                         'step_idx': int(s.get('step', idx) or idx),
                         'response': str(s.get('reply', '') or ''),
-                        'soul_id': soul_id, 'model_id': model_id,
+                        'soul_id': soul_id, 'model_id': model_id, 'actor': actor,
                         'cot': str(s.get('cot', '') or ''),
                         'tool_call': str(s.get('toolCall', '') or ''),
                         'tool_result': str(s.get('toolResult', '') or ''),
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     print(f"[SaveDialog] 🤖 AI 收尾合写已入队: session={session_id}, turn={turn_id}, rows={len(entries)}")
     return save_queue.enqueue_group(session_id=session_id, entries=entries)
 
 
 def save_human_finish(session_id, turn_id, showprompt, user_input, input_oratio,
-                      actor_info, meta_owner, action_scope=None, femo_id="unknown",
-                      raw_action_scope=None, node_prompt=None):
+                      actor_info, job_users, action_scope=None, femo_id="unknown",
+                      raw_action_scope=None, node_prompt=None, actor=''):
     """human 节点收尾合写（2026-08-29；2026-09-27 收卷一拍）：prompt、showprompt
     与玩家输入行同一事务落库，turn 号由调用方在收卷时刻现取（永远新鲜）——
     并行分支推号后，迟到的人类发言落旧号会被增量窗口永久过滤（job 2613 实证）。
     输入为空（如超时放行）时仍落 prompt 行（node_prompt）——「超时留痕」语义随
-    行搬家：台账上留得住"这个节点等过人"。"""
-    user_scope, soul_scope = _build_scope(action_scope, actor_info, meta_owner, raw_action_scope)
+    行搬家：台账上留得住"这个节点等过人"。
+    actor: 执行者角色名（2026-10-10，带 @ 或空；只落**输入行**——用户拍板：
+    人类台词记执行者，随同的 prompt/show 行是脚本幕后/旁白、actor 记 'femo'；
+    缺省空=极简剧本无 actor）。"""
+    user_scope, soul_scope, actor_scope = _build_scope(action_scope, actor_info, job_users, raw_action_scope)
     raw_user = actor_info.get('user')
     soul_id = str(actor_info['soul']) if actor_info.get('soul') else ''
     entries = []
     if node_prompt:
         entries.append({'kind': 'node_prompt', 'turn_id': turn_id, 'oratio_idx': 0,
                         'text': node_prompt, 'femo_id': femo_id,
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'actor': 'femo',
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     if showprompt:
         entries.append({'kind': 'dialog_show', 'turn_id': turn_id, 'oratio_idx': 1,
                         'text': showprompt, 'femo_id': femo_id,
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'actor': 'femo',
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     if user_input:
         entries.append({'kind': 'human_input', 'turn_id': turn_id,
                         'oratio_idx': input_oratio, 'text': user_input,
                         'user_id': str(raw_user) if raw_user else '', 'soul_id': soul_id,
-                        'user_scope': user_scope, 'soul_scope': soul_scope})
+                        'actor': actor,
+                        'user_scope': user_scope, 'soul_scope': soul_scope,
+                        'actor_scope': actor_scope})
     print(f"[SaveDialog] 💬 human 收尾合写已入队: session={session_id}, turn={turn_id}, rows={len(entries)}")
     if not entries:
         return None

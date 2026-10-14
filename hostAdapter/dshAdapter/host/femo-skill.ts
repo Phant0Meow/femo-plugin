@@ -15,16 +15,22 @@
  * `ctx.skills.register()` 落在全局层 → **所有会话、所有预设都看得见**；用户若
  * 在自己的 skills 目录放一份同名 skill，按 dsh 的层优先级可以顶掉它（可定制）。
  *
- * 【为什么用 inject 而不进静态 inject】静态注入会让没有 ctx.skills 的旧宿主
- * 等一个永远不出现的服务、整个插件跟着挂死（同已清退的「预设双制供给」那件的
- * 教训）；动态
- * inject 是「服务就绪才登记，没有就只打一行日志」。
+ * 【为什么用动态 inject，不进静态 inject，更不能直读】dsh 的服务按「声明才可
+ * 见」记账：每个插件 fiber 手里只有它声明过的那几个服务（index.ts 的 inject
+ * 数组），没声明的服务提供在别的 bundle fiber 里（比如 system-prompt 是 dsh-base
+ * 清单里与本法插件平级的另一个 entry），沿祖先 fiber 向上找永远遇不到——直读
+ * 必抛「cannot get property … without inject」，而且异常冒出 apply 会记整个
+ * 插件激活失败（tools/事件全陪葬，2026-10-11 dsh 桌面版实案）。静态注入也不
+ * 行：那会让没有该服务的旧宿主等一个永远不出现的服务、整个插件跟着挂死（同已
+ * 清退的「预设双制供给」那件的教训；skills 与 systemPrompt 同理）。动态 inject
+ * 是「服务就绪才登记，没有就只打一行日志」，插件其余部分照常激活。
  *
  * 【同一模块还管两件事，都与「让模型知道有这能力」有关】
  *  1. 全局 femo:root 段（根路径一行）——不载入教条时也知道 femo 系统在哪；
  *  2. 全局 femo:tips 段（一句话：本会话有 femo-* 工具、要写/跑剧本就载入本 skill）。
  * 第 2 条是「所有会话都支持 femo 工具」这句话的**提示面**：工具本身早就在全局
- * 注册（tools.ts），差的就是有人告诉模型它们存在。
+ * 注册（tools.ts），差的就是有人告诉模型它们存在。这两段与 skill 一样走动态
+ * inject(['systemPrompt'])，服务就绪才挂。
  */
 
 import { readFileSync } from 'node:fs'
@@ -102,16 +108,23 @@ export function femoSkillContent(femoRoot: string): string {
  * 幂等（装配期调用一次）；服务缺席只留日志，不影响插件其余部分。
  */
 export function installFemoSkill(ctx: Context, femoRoot: string): void {
-  // 两段系统提示（全局；无 systemPrompt 服务时各自内部留痕返回 undefined）。
-  ctx.effect(() => installFemoRootSection(ctx) ?? (() => undefined), 'femo-plugin: femo:root section')
-  installTipsSection(ctx)
-
   type InjectFn = (services: readonly string[], callback: (child: Context) => void) => void
   const inject = (ctx as unknown as { inject?: InjectFn }).inject
   if (typeof inject !== 'function') {
-    console.log('[femo-plugin] femo skill: ctx.inject unavailable; /femo skill not registered')
+    console.log('[femo-plugin] femo skill: ctx.inject unavailable; /femo skill 与两段提示段都未挂载')
     return
   }
+
+  // 两段系统提示（全局）——与 skill 同款动态 inject（为什么不能直读
+  // ctx.systemPrompt，见文件头【为什么用动态 inject】）。服务就绪才挂段；
+  // 段本体（persona.ts）自带「服务缺席留痕返回 undefined」的降级契约。
+  console.log('[femo-plugin] femo skill: waiting for ctx.systemPrompt …')
+  inject(['systemPrompt'], (child) => {
+    ctx.effect(() => installFemoRootSection(child) ?? (() => undefined), 'femo-plugin: femo:root section')
+    installTipsSection(child)
+    console.log('[femo-plugin] femo:root / femo:tips sections installed (global)')
+  })
+
   // 装配可观测性（本插件有过「inject 的服务名写错 → 回调永不触发 → 静默空转」的
   // 先例）：等待行先打，注册成功/失败再各打一行——三行齐全才说明这一环真的接上了。
   console.log('[femo-plugin] femo skill: waiting for ctx.skills …')

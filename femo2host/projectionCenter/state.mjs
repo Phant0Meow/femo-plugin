@@ -41,6 +41,18 @@
 
 const INIT_QP = new URLSearchParams(location.search);
 
+// 快照窗口化预算两本账（2026-10-12 第二刀）：
+//   PAINT_BYTES=首屏预算——WS 连接串 ?win= 与整场回放 REST 拉取用它：hub 只送
+//   头尾各这么多、中间省略。压到 256KB 是为了手机链路 0.5 秒级咬住首屏
+//   （用户拍板「能不能让它迅速的显示」）。
+//   WIN_BYTES=展开预算——省略号展开钮按请求带给 hub（ctrl range / 与
+//   /chronica/range 都收 per-request win），保住 10-08 拍板的「单侧 1MB」
+//   形态：首屏快、展开一次一大块。
+// 两本账都防巨行失灵——hub 侧配套「巨行不吞」（单行超预算不拉进首屏，
+// 最末行例外），见 projection_hub._window_rows。
+export const WIN_BYTES = 1024 * 1024;
+export const PAINT_BYTES = 256 * 1024;
+
 export const S = {
 
   // ── 连接 ────────────────────────────────────────────────────────────
@@ -58,6 +70,13 @@ export const S = {
   //   headEnd/tailStart=已展开到的边界行号（随展开推进）；*0=快照初值（身份
   //   对账用）；token=快照序号（rows-range 应答对账，防换场后的迟到处帧错插）；
   //   _busy=一次一发，应答回来才放下一发。null=没有省略段（全量快照）。
+  //   chronica 非 null（2026-10-12 整场回放窗口化）：位置对账模式，展开走
+  //   REST /chronica/range（panels.chronicaRange）。边界两本账——短列表
+  //   （S.rows=窗口化后）与全量列表各记各的：headEnd=短列表头段末行下标
+  //   （数值上恒等于展开请求的 lo，随 dn 展开同加块长）；tailStart=短列表
+  //   尾段首行下标=省略块落点（任何一侧展开都同加块长）；tailStartFull=
+  //   全量列表的 mid 终点（展开请求的 hi，随 up 展开递减）。hub elided 回的
+  //   head_end/tail_start 是全量下标，loadChronicaView 换算成上面这本账。
   elide: null,
   // 打字机中的直播块：key → {actor, blockKind, text, host}。live/live-done
   // 逐块增删，live-clear 换场全清，快照捎带的正在打块也落这里。
@@ -102,4 +121,15 @@ export const S = {
   // 接线）：抗刷新，busy 不进镜像——刷新即解锁可重发。
   // 状态全在内存：全量重绘不丢草稿不丢焦点。
   ihumanDrafts: {},
+
+  // ── 认领角色（2026-10-11 双user 刀I，用户拍板）───────────────────────
+  // 当前场剧本的 human 型演员 @名清单：hub views 载荷捎带（flow_start 由桥
+  // 把它随花名册一起登记进 cast.json，解析权在引擎），panels.applyViews 写、
+  // main.refreshActorBtn 读（决定「认领角色」钮显隐与下拉内容）。老 hub/
+  // 老场次没有这份名单=空表——钮不显，零回归。
+  scriptHumans: [],
+  // 演员绑定账当选视图的精简副本（actor → {sid,host,type?,user_id?}）：
+  // main.fetchActorBindings 现取 /sessions/actor-preferences 后写。钮点亮
+  // （「我认领的」）与下拉三态（我的/别人绑的/没主）都从它对号现算。
+  actorBindings: {},
 };

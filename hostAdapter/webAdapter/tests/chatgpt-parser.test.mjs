@@ -159,3 +159,40 @@ test('新协议二刀（j2726 20:00 实帧）：裸数组信封 {"v":[…]} 扛�
     '裸数组信封扛的正文主体不能丢');
   assert.equal(p.finished, true, '裸数组里的 status replace 也算结束信号');
 });
+
+test('双路重投去重（2026-10-13 j2735_10 全文翻倍实帧）：批补丁与顶层 append 同文交替只进话一遍', () => {
+  const p = makeParser();
+  const lines = [
+    // 落位（旧协议形状：parts[0] 空串）
+    'data: {"v":{"message":{"id":"d1","author":{"role":"assistant","name":null,"metadata":{}},"content":{"content_type":"text","parts":[""]},"status":"in_progress"}}}',
+    // 同一块正文先批补丁投一遍……
+    'data: {"p":"","o":"patch","v":[{"p":"/message/update_time","o":"replace","v":1},{"p":"/message/content/parts/0","o":"append","v":"@GPT：猫猫，这次 DeepSeek 真有"}]}',
+    // ……再顶层 append 投一遍（j2735_10 实帧：两路同文紧邻交替，页面幂等只渲染一遍）
+    'data: {"p":"/message/content/parts/0","o":"append","v":"@GPT：猫猫，这次 DeepSeek 真有"}',
+    // 下一块照旧双投（批补丁 → 顶层）
+    'data: {"p":"","o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"年表和 Part 1"}]}',
+    'data: {"p":"/message/content/parts/0","o":"append","v":"年表和 Part 1"}',
+    // 纯批补丁（单路）与纯顶层（单路）各来一块——去重闸不许误伤
+    'data: {"p":"","o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"，只走一路的块"}]}',
+    'data: {"p":"/message/content/parts/0","o":"append","v":"，顶层单路也照收"}',
+    // 正常续写首尾同文（新内容恰与已收尾重复的字面情况：已在话里=语义等价，吞了不丢）
+    'data: {"p":"/message/content/parts/0","o":"append","v":"，顶层单路也照收"}',
+    'data: {"type":"message_stream_complete"}',
+  ];
+  for (const l of lines) p.feedLine(l);
+  assert.equal(p.content, '@GPT：猫猫，这次 DeepSeek 真有年表和 Part 1，只走一路的块，顶层单路也照收',
+    '双投块只进话一遍，单路块不误伤');
+  assert.ok(p.dedupDropped >= ('@GPT：猫猫，这次 DeepSeek 真有' + '年表和 Part 1').length, '去重量有账可查');
+  assert.equal(p.finished, true);
+});
+
+test('双路重投去重：落位新消息重开一轮时窗口重置，跨消息不误吞', () => {
+  const p = makeParser();
+  const lines = [
+    'data: {"v":{"message":{"id":"a","author":{"role":"assistant"},"content":{"content_type":"text","parts":["第一轮收尾语"]}}}}',
+    // 新消息落位（新协议：自带首段）——首段与上一轮尾同文也不许吞
+    'data: {"v":{"message":{"id":"b","author":{"role":"assistant"},"content":{"content_type":"text","parts":["第一轮收尾语"]}}}}',
+  ];
+  for (const l of lines) p.feedLine(l);
+  assert.equal(p.content, '第一轮收尾语', '新落位重开一轮，窗口随 content 重置');
+});

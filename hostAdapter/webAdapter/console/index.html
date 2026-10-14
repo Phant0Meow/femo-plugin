@@ -399,7 +399,7 @@
 // 运行回执取 job id。画法（这里表格、侧栏卡片）留各页。
 import { $, escapeHtml as esc, createToast } from '/console/shared/dom.mjs';
 import { createRepaintGuard } from '/console/shared/guard.mjs';
-import { seatState, bindRefusal, offlineRollCall, attendanceRefusal } from '/console/shared/seats-core.mjs';
+import { seatState, bindRefusal, offlineRollCall, attendanceRefusal, actorWarningNotice } from '/console/shared/seats-core.mjs';
 import { humanWaitKey, composeHumanSubmission, collectNonEmptyVars, answerOutcome } from '/console/shared/human-seat-core.mjs';
 import { jobIdFromRunResult } from '/console/shared/run-core.mjs';
 import { femoLogoSvg } from '/console/shared/femo-logo.mjs';
@@ -611,14 +611,22 @@ $('#run').addEventListener('click', async () => {
   $('#toolOut').textContent = '执行中…';
   // 运行/续跑前点名（暂停不用）：全在线直接放行；缺席行行自带凑齐指导。
   // 续跑带 job_id——按该场冻结选角账对账（与派工 resolveSeat 同款优先级）。
+  // 2026-10-10 起带演员绑定账对账（actorCheck）：多绑=报错行（拦），少绑=
+  // warning 不拦——拼在执行结果前面让作者看见。
+  let actorWarn = '';
   if (action === 'fresh_start' || action === 'resume') {
     try {
       const at = await j('/seats/attendance', action === 'resume' && $('#jobId').value.trim() ? { job_id: Number($('#jobId').value.trim()) } : {});
-      const absent = offlineRollCall(at?.seats, at?.needed);
+      const absent = offlineRollCall(at?.seats, at?.needed, at?.actorCheck);
       if (absent.length) { $('#toolOut').textContent = attendanceRefusal(absent, '运行'); return; }
+      actorWarn = actorWarningNotice(at?.actorCheck?.warnings);
     } catch { /* 点名通道失败不拦运行——femo_run 自己会报 */ }
   }
-  try { const r = await j('/tools/femo_run', body); $('#toolOut').textContent = JSON.stringify(r, null, 2); const jid = jobIdFromRunResult(r); if (jid) $('#jobId').value = jid; }
+  try {
+    const r = await j('/tools/femo_run', body);
+    $('#toolOut').textContent = (actorWarn ? actorWarn + '\n\n' : '') + JSON.stringify(r, null, 2);
+    const jid = jobIdFromRunResult(r); if (jid) $('#jobId').value = jid;
+  }
   catch (e) { $('#toolOut').textContent = String(e); }
   refresh();
 });
@@ -699,7 +707,7 @@ mirrorBtn.addEventListener('click', async () => {
 
 async function launchViaExt(extIds) {
   if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage || !extIds.length) {
-    svcNote('拉不起服务：本页发不了扩展消息——请手动跑 start-service.cmd', true);
+    svcNote('拉不起服务：本页发不了扩展消息——请手动跑启动脚本（Windows start-service.cmd / macOS start-service.command）', true);
     return;
   }
   for (const id of extIds) {

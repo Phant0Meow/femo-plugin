@@ -1,13 +1,18 @@
 """
 FEMO_scope_resolver.py — Scope 解析模块
 ===================================
-将 FEMO 语法中的 scope 表达式转换为纯数字的 user_scope 和 soul_scope 列表。
+将 FEMO 语法中的 scope 表达式转换为可见性三维列表。
 
-输入：FEMO 的 scope 列表，如 [@hostgod, @wolfbob, {alive_players}]
-输出：(user_scope: List[int], soul_scope: List[int])
-  - 正数 → soul_id（存入 soul_scope）
-  - 负数 → user_id（取绝对值存入 user_scope）
-  
+输入：FEMO 的 scope 列表，如 [@hostgod, @Diana, {alive_players}]
+输出：(user_scope, soul_scope, actor_scope)，所有 ID 均为字符串。
+  - user_scope：user 维度（2026-10-11 起语义=参与权——哪个人类用户拥有或参与
+    了这段记录；运行时登记制落地后每行抄当前 Job 登记的全部人类 user）。
+  - soul_scope：soul 维度（有 soul 的 AI/人类 actor）。
+  - actor_scope（2026-10-11 双user 刀A 新增）：角色维度——scope 表达式展开出的
+    @actor 名单，@ 全名照抄（@ 纪律：不摘不加），AI 与人类一视同仁。存法与
+    soul_scope 同构：剧本 scope 写了谁就存谁；`all` 展开全部 actor 名；
+    `self` 由 save_dialog._build_scope 按发言者自己注入。
+
 !!!不不不，已经改了，再也不要纯数字了！我们用字符串，保留字符串！
 """
 
@@ -18,16 +23,20 @@ def resolve_scope(
     scope_str: str,
     actors: Dict[str, Any],
     var_manager,
-) -> Tuple[List[str], List[str]]:
+) -> Tuple[List[str], List[str], List[str]]:
     """
     解析 scope 字符串，支持新语法：
       [@God, @Diana, @someactor_var] + somevar_list
-    返回 (user_scope, soul_scope)，所有 ID 均为字符串。
+    返回 (user_scope, soul_scope, actor_scope)，所有 ID 均为字符串。
     """
     # ── 0. 保留字段：all（大小写不敏感）= 全可见（所有 actors）──
     if scope_str.strip().lower() == 'all':
-        user_scope, soul_scope = [], []
+        user_scope, soul_scope, actor_scope = [], [], []
         for name, actor in actors.items():
+            # actor 维度（2026-10-11）：一视同仁，AI 人类都进——名字取声明表
+            # 正身原样（@ 纪律：不摘也不加）。
+            if name:
+                actor_scope.append(str(name))
             if hasattr(actor, 'type') and actor.type.value == 'ai':
                 sid = getattr(actor, 'soul', None)
                 if sid is not None:
@@ -43,7 +52,7 @@ def resolve_scope(
                 sid = getattr(actor, 'soul', None)
                 if sid is not None:
                     soul_scope.append(str(sid))
-        return sorted(set(user_scope)), sorted(set(soul_scope))
+        return sorted(set(user_scope)), sorted(set(soul_scope)), sorted(set(actor_scope))
 
     # ── 1. 按 + 号分段（注意保护方括号内的内容）────
     parts = _split_scope_by_plus(scope_str)
@@ -71,13 +80,17 @@ def resolve_scope(
             resolved = _resolve_single_actor(item, actors, var_manager)
             actor_names.append(resolved)
 
-    # ── 3. 根据 actor 类型分类为 user_scope / soul_scope ──
+    # ── 3. 根据 actor 类型分类为 user_scope / soul_scope / actor_scope ──
     user_scope = []
     soul_scope = []
+    actor_scope = []
     for name in actor_names:
         actor = actors.get(name)
         if not actor:
             raise ValueError(f"scope 中的 actor '{name}' 未在 actors 中声明")
+        # actor 维度（2026-10-11）：一视同仁，AI 人类都进，@ 全名照抄。
+        if name:
+            actor_scope.append(str(name))
         # AI actor
         if hasattr(actor, 'type') and actor.type.value == 'ai':
             soul_id = getattr(actor, 'soul', None)
@@ -97,7 +110,8 @@ def resolve_scope(
 
     user_scope = sorted(set(user_scope))
     soul_scope = sorted(set(soul_scope))
-    return user_scope, soul_scope
+    actor_scope = sorted(set(actor_scope))
+    return user_scope, soul_scope, actor_scope
 
 
 def _split_scope_by_plus(scope_str: str) -> List[str]:

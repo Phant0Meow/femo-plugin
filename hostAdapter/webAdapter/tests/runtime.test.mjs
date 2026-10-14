@@ -960,3 +960,45 @@ test('runtime: model_id 落账——交卷信封带 web:<站点名>；席位无 
   assert.ok(speech2, '无 site 席位照常交卷');
   assert.equal(speech2.args.body.model_id, undefined, '无 site 不伪造 model_id（信封不带该栏）');
 });
+
+// ── 续跑代际（2026-10-11 j2731 实案锁）────────────────────────────────
+test('runtime: 按停中止不落「已交卷」账——续跑重发的同号拍照常派工', async () => {
+  // 实案：用户按停 → abortAll 把在飞回合记成「已交卷」→ 续跑后引擎重建
+  // Runtime、拍号从 0 重计、重发同号请求 → 连吃「双来路迟到拍」dedup →
+  // 引擎在节点上永等。中止 ≠ 交卷：一个字节没交的回合不许进防重账。
+  const { rt, sent, bridge } = makeRuntime({ resolveSeat: async () => SEAT });
+  rt.seats.upsertTabs('connA', [SEAT]);
+  const brief = { job_id: 8, wait_key: 'j8:ai_[AI发言]_1', node_name: 'AI发言', actor_name: 'wolf-seer', actor_info: { soul: 'wolf-seer' }, blocks: { prompt: '发言' } };
+  const first = await rt.dispatchActorRequest(brief);
+  assert.equal(first.accepted, true);
+  // 用户按停：中止在飞回合（停下信号事件现场）
+  bridge.onEvent('flow_paused', { job_id: 8 });
+  assert.equal(rt.stats().inflight, 0, '按停即在飞清空');
+  // 续跑：拍号从 0 重计，同号请求重发——必须照常派工
+  const again = await rt.dispatchActorRequest(brief);
+  assert.equal(again.accepted, true, '中止不落账：同号重发不被误杀');
+  assert.equal(sent.length, 2);
+});
+
+test('runtime: flow_start 代际重置——清防重账+释放在飞，同代保护不动', async () => {
+  const { rt, sent, bridge } = makeRuntime({ resolveSeat: async () => SEAT });
+  rt.seats.upsertTabs('connA', [SEAT]);
+  const brief = { job_id: 9, wait_key: 'j9:ai_[AI发言]_1', node_name: 'AI发言', actor_name: 'wolf-seer', actor_info: { soul: 'wolf-seer' }, blocks: { prompt: '发言' } };
+  await rt.dispatchActorRequest(brief);
+  const deliveryId = sent[0].deliveryId;
+  // 正常交卷：本代该 id 落「已交卷」防重账
+  rt.onSeatReport({ type: 'sent', deliveryId, sessionId: SEAT.sessionId });
+  rt.onSeatReport({ type: 'reply', deliveryId, sessionId: SEAT.sessionId, text: '我说完了' });
+  await new Promise(r => setTimeout(r, 20));
+  // 同一代内重复 → 原保护照旧（第二来路迟到拍丢弃）
+  const sameGen = await rt.dispatchActorRequest(brief);
+  assert.equal(sameGen.accepted, false);
+  assert.equal(sameGen.reason, 'duplicate (already completed)');
+  // 续跑：flow_start 落地 → 跨代身份作废，同号新拍照常派工
+  bridge.onEvent('flow_start', { job_id: 9 });
+  const nextGen = await rt.dispatchActorRequest(brief);
+  assert.equal(nextGen.accepted, true, 'flow_start 已清账：同号新拍可派工');
+  // 别场的账不受牵连
+  const otherJob = await rt.dispatchActorRequest({ ...brief, job_id: 10, wait_key: 'j10:ai_[AI发言]_1' });
+  assert.equal(otherJob.accepted, true);
+});

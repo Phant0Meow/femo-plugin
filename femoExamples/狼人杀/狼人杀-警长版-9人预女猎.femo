@@ -1,7 +1,6 @@
 meta:
   name = 狼人杀9人预女猎警长版
   version = 1.0
-  owner = 001
   session = new
   output_style = |
     这是一局狼人杀游戏！你的身份牌决定了你所在的阵营，你要动脑子，努力让自己的阵营获胜。你要努力赢！
@@ -18,7 +17,7 @@ meta:
 actors:
   ai @1号 = soul:ai1
   ai @2号 = soul:ai2
-  human @3号 = soul:human, source:0
+  human @3号 = soul:human
   ai @4号 = soul:ai3
   ai @5号 = soul:ai4
   ai @6号 = soul:ai5

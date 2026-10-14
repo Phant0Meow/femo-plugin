@@ -6,12 +6,16 @@
  * 本件的 seatForSeg/seatAllowed/outVarsFor/draftOfSeg 是「等待态问询」的判据
  * 单源（2026-10-02 等待席位清单化：段键对席位、席位问视角/变量/草稿）：
  * composer 单向 import 本件，反向绝不 import composer——环不存在（施工清单 §六）。
+ * 【2026-10-12 换轴：等待=席位不是段】hub 在 human_wait 那拍不再开段行，停靠席
+ * 的输入卡由等待席位直画（seatCardHtml——头槽/名字/三态全部来自席位本体，不依赖
+ * 段行存在）；人类台词段=交卷那一刻的普通新段，走主轨按 scope 自然上墙。
  * pendingPlugins（插件注入行攒队）是本件私有：render 从 rows 里摘出来、并进
  * 位置最近的段，WS 分发器不碰它。
  */
 import { S } from './state.mjs';
 import { esc, hostTag, faIcon, tagHtml, hhmmss, fitTextarea } from './util.mjs';
 import * as HRC from '/host/hub-render-core.mjs';
+import { myUserId } from './identity.mjs';
 
 const elTl = document.getElementById('tl');
 // 停靠席独占容器（2026-10-03 拆分）：人类输入席住在 #dock，与主轨分开重绘——
@@ -31,8 +35,22 @@ export function seatForSeg(seg) {
   return S.waitingSeats.find(x => String(x.seg || '') === s) || null;
 }
 // 本视角是否许在这一席输入（§5.3 可见性矩阵收共享规范件 hub-render-core）。
+// user 对号（2026-10-11 双user 刀E）：席位带登记 user 时只有本人的设备亮输入
+// 框（hub 查演员定格账标的，作者拍板「各 user 共用一个投影中心，不同设备不同
+// 身份」）；未绑定席（无 user）谁的输入框都不亮——认领后才有主（认领钮在
+// doingHtml，认领=把自己登录的 user 写进演员账）。
 export function seatAllowed(seat) {
-  return HRC.composerAllowedFor(S.currentView, seat);
+  if (!HRC.composerAllowedFor(S.currentView, seat)) return false;
+  const uid = String((seat && seat.user) || '');
+  return !!uid && uid === myUserId();
+}
+// 席位输入框为什么不亮（刀E 页面文案）：'mine'=亮 / 'claimed'=别人占了 /
+// 'unbound'=没主（可认领）/ 'view'=视角不放行。
+export function seatDeniedReason(seat) {
+  if (!HRC.composerAllowedFor(S.currentView, seat)) return 'view';
+  const uid = String((seat && seat.user) || '');
+  if (!uid) return 'unbound';
+  return uid === myUserId() ? 'mine' : 'claimed';
 }
 // 席位所在节点声明的 out 变量名（2026-09-24 赋值浮层数据源，与 DSH 投影窗
 // composer 的 run.outVars 同源——引擎 human_wait 事件 out_vars 字段经 hub
@@ -155,10 +173,19 @@ export function render() {
   // 分别过分拣循环，主轨正中插省略号块。两段各自的工具配对/插件攒队/停靠判定
   // 照旧（跨分界不存在真实相邻行——中间隔着省掉的整段）；分界对不上行号时
   // 不画（换场竞态：下一拍快照自然重同步）。
+  // 整场回放（2026-10-12 窗口化补刀）：边界是**拼接列表的位置**不是行号——
+  // 多本 job 拼接的行号跨块撞号（各自从 1 起数），S.elide 带 chronica 标记
+  // 时按下标直切，展开合并（panels.chronicaRange）也按位置插，两端一致。
   let headArr = S.rows, tailArr = null;
   if (S.elide) {
-    const i = S.rows.findIndex(r => r.n === S.elide.headEnd);
-    const k = S.rows.findIndex(r => r.n === S.elide.tailStart);
+    let i, k;
+    if (S.elide.chronica != null) {
+      i = S.elide.headEnd; k = S.elide.tailStart;
+      if (!(i >= 0 && k > i && k <= S.rows.length)) i = -1;   // 账已对不上（理论不可达）：摘省略号
+    } else {
+      i = S.rows.findIndex(r => r.n === S.elide.headEnd);
+      k = S.rows.findIndex(r => r.n === S.elide.tailStart);
+    }
     if (i >= 0 && k > i) {
       headArr = S.rows.slice(0, i + 1);
       tailArr = S.rows.slice(k);
@@ -190,9 +217,17 @@ export function render() {
   for (const p of pendingPlugins.splice(0)) mainParts.push(rowHtml(p));
   // 打字机中的块
   for (const b of S.liveBlocks.values()) mainParts.push(liveRowHtml(b));
-  // 停靠席行进 #dock（序=行序=human_wait 到达序；行还没落账的席位这拍不画，
-  // 下一拍行到了自然出现——human_wait 广播早于段落账半拍，hub 既有节奏）
-  for (const r of docks) dockParts.push(rowHtml(r));
+  // 停靠席（2026-10-12 换轴）：输入卡=等待席位直画。席位清单先行（human_wait
+  // 那拍即到、不落账本），逐席画 seatCardHtml——不再等段行（等待段已不存在）；
+  // 旧账里仍有「等待中的段行」时照旧走 rowHtml（同一席只画一份，段行优先）。
+  const seenSeats = new Set();
+  for (const r of docks) { if (r.seg) seenSeats.add(String(r.seg)); dockParts.push(rowHtml(r)); }
+  for (const seat of S.waitingSeats) {
+    const sg = String(seat.seg || '');
+    if (!sg || seenSeats.has(sg)) continue;
+    seenSeats.add(sg);
+    dockParts.push(seatCardHtml(seat, sg));
+  }
   // 空态提示（首帧快照到达后才判空——开屏的一瞬不算）：空账本≠坏掉，
   // 告诉用户去看哪、等什么（2026-09-21「经常不加载对话」排障附带）。
   if (S.snapSeen && S.rows.length === 0 && S.liveBlocks.size === 0) {
@@ -517,10 +552,88 @@ function seatToolsHtml(seat, draft, seg) {
 // 随内容长高的输入框（寄出/变量赋值在名字行右端，见 seatToolsHtml）；已寄出=
 // 等收账提示，出错就地显示、改改就能重寄。Esc 收起与快捷键提示行均已退役
 // （2026-10-02 用户拍板：失焦即收）。本块随所在段整段停靠在时间轨最末（docks）。
+// 等待席位直画的输入卡（2026-10-12 换轴）：等待=席位不是段——hub 在 human_wait
+// 那拍不再开段行，本卡按席位造一个 section 形状的壳：头部槽=席位自带的演出提示/
+// 指令（hub 随等待帧下发，head_items），名字行=执行者（actor_display 优先）+ 展开时
+// 的右上工具组，正文=doingSeatHtml 三态。用户拍板：「输入框不要当任何新段了，输入框
+// 当一个独立的东西，每个人类视角只能看见自己的输入框，输入框有自己的上墙逻辑；
+// 人类新段是消息输入发送成功的那一刻才建立」——数据真相源=等待席位清单，本卡是
+// 它的唯一画法；观众可见性=hub 等待帧透镜（席位通道）现成裁决。
+function seatCardHtml(seat, seg) {
+  const draft = S.ihumanDrafts[seat.wait_key];
+  const whoName = HRC.seatWho(seat);
+  const expanded = !!(draft && draft.expanded) && seatAllowed(seat)
+    && seatDeniedReason(seat) === 'mine';
+  const tools = expanded ? seatToolsHtml(seat, draft, seg) : '';
+  const headItems = (Array.isArray(seat.head_items) ? seat.head_items : [])
+    .map(x => itemHtml(x, false, 'seat:' + String(seat.wait_key || '') + ':' + (x.kind || '')))
+    .join('');
+  // 行头不带时刻：席位不是行，没有天然时戳；而停靠席的渲染纪律是「串与上次
+  // 相同就不写 DOM」——串里混进实时时钟＝每 120ms 打字机渲染都把 #dock 整块
+  // 拆建＝输入框反复失焦、IME 组词被打断（2026-10-13 实锤）。卡上一切值必须
+  // 是席位/草稿的状态函数，状态不变串就不变。
+  return rowShell('k-gold',
+    (seat.host ? hostTag(seat.host) : '') + '<span class="t">等待发言</span>',
+    '<div class="section open humanwait">' + headItems +
+      '<div class="who"><span class="who-name">' + esc(whoName) + '</span>' + tools + '</div>' +
+      doingSeatHtml(seat, seg) + '</div>');
+}
+// 席位输入卡的三态正文（doingHtml 的席位直画版——不读行，全部判据来自席位）：
+// 召唤行/输入框/已寄出/认领/他人席位/视角不放行，与段行等待席逐态同款。
+function doingSeatHtml(seat, seg) {
+  const draft = S.ihumanDrafts[seat.wait_key] || null;
+  if (!draft) return '';
+  const deny = seatDeniedReason(seat);
+  if (deny === 'claimed') {
+    return '<div class="narrate doing dim">「' + esc(HRC.seatWho(seat)) + '」是 ' +
+      esc(seat.user) + ' 的席位，等你登录对应用户发言。</div>';
+  }
+  if (deny === 'unbound') {
+    return '<div class="ihuman-claim"><span class="dim">「' + esc(HRC.seatWho(seat)) +
+      '」还没绑定 user</span>' +
+      '<button type="button" class="claim-btn" data-claim="' + esc(seg) + '">' +
+      '认领这个角色（我是 ' + esc(myUserId()) + '）</button></div>';
+  }
+  if (deny === 'view' || !seatAllowed(seat)) return '';   // 本视角不画这席（透镜语义留在席位通道）
+  if (draft.busy) {
+    return '<div class="ihuman-note busy">已寄出，等引擎收账…</div>';
+  }
+  if (!draft.expanded) {
+    const t = String(draft.text || '');
+    const has = !!t.trim();
+    const label = has ? (t.split('\n')[0] || '…') : '点这里输入发言……';
+    return '<button type="button" class="ihuman-hint narrate doing' + (has ? ' has-draft' : '') +
+      '" data-seg="' + esc(seg) + '" title="' + (has ? '草稿已保留 · 点击继续输入' : '点击就地输入') + '">' +
+      esc(label) + '</button>';
+  }
+  const varUi = (outVarsFor(seat).length > 0 && draft.varsOpen)
+    ? '<div class="varpanel">' + varPanelHtml(seg) + '</div>'
+    : '';
+  return varUi +
+    '<textarea class="ihuman-text" data-seg="' + esc(seg) + '" rows="1" ' +
+    'enterkeyhint="enter" placeholder="直接输入 · Enter 换行 · Ctrl+Enter 寄出"></textarea>' +
+    (draft.err ? '<div class="ihuman-note err">' + esc(draft.err) + '</div>' : '');
+}
 function doingHtml(r) {
   const seat = seatForSeg(r.seg);
   const draft = seat ? S.ihumanDrafts[seat.wait_key] : null;
-  if (!seat || !draft || !seatAllowed(seat)) {
+  if (!seat || !draft) {
+    return '<div class="narrate doing">正在…</div>';
+  }
+  // user 对号三态（2026-10-11 双user 刀E）：别人的席=只看不写；没主的席=
+  // 认领钮（把自己登录的 user 写进演员账，认领即补定格、本席即时有主）。
+  const deny = seatDeniedReason(seat);
+  if (deny === 'claimed') {
+    return '<div class="narrate doing dim">「' + esc(seat.actor || '') + '」是 ' +
+      esc(seat.user) + ' 的席位，等你登录对应用户发言。</div>';
+  }
+  if (deny === 'unbound') {
+    return '<div class="ihuman-claim"><span class="dim">「' + esc(seat.actor || '') +
+      '」还没绑定 user</span>' +
+      '<button type="button" class="claim-btn" data-claim="' + esc(r.seg) + '">' +
+      '认领这个角色（我是 ' + esc(myUserId()) + '）</button></div>';
+  }
+  if (deny === 'view' || !seatAllowed(seat)) {
     return '<div class="narrate doing">正在…</div>';
   }
   if (draft.busy) {
@@ -649,10 +762,15 @@ function rowHtml(r) {
     // 放槽序最前（名字槽之前）——本段回合的输入侧。
     const plug = (r._plugs || []).map(p =>
       foldDiv(p.t + ':' + p.n, 'plugin', tagHtml('puzzle', '插件注入'), esc(p.text))).join('');
-    // humanwait=本段对得上等待席位（在等人类）——等人类的场面不算「输出中」，
+    // humanwait=**开着的**段对得上等待席位（在等人类）——等人类的场面不算「输出中」，
     // 翡翠主题的运行中卡不点亮（显示层标记；2026-10-02 起看等待事实本身，
     // 不再叠视角/展开态——不能输入的视角下等人类同样不是输出中）。
-    const humanWait = !!_seat;
+    // 2026-10-13 加 !r.open：humanwait 只参与 open 段的呼吸灯豁免（app.css
+    // .section.open:not(.humanwait)::after），闭段挂它没有语义；却会让收麦
+    // 那一拍的重播 row-update（席位离册 → _seat 消失）翻出不同的类串 →
+    // 整段被判「变了」重写 DOM = 用户看到的「上墙一两秒后闪一下」。闭段类串
+    // 恒定后，重播落在「与上次相同就不写 DOM」的护栏上，闪现消失。
+    const humanWait = !!_seat && !!r.open;
     return rowShell('k-gold', head, '<div class="section' + (r.open ? ' open' : '') +
       (humanWait ? ' humanwait' : '') + '">' + plug + items + drafts + doing + '</div>');
   }

@@ -34,13 +34,22 @@ if (globalThis.__femoSeatInjected === chrome.runtime.id) {
 globalThis.__femoSeatInjected = chrome.runtime.id;
 
 /** 输入框候选：真页盘点实证的 #prompt-textarea（ProseMirror 可编辑 DIV）打头，
- *  后面是结构兜底——都按「可见尺寸」过滤（页上藏着一个不可见的 fallback
- *  textarea，会被排除）。 */
+ *  form 作用域内的 contenteditable 殿后，textarea 收底——都按「可见尺寸」过滤
+ *  （页上藏着一个不可见的 fallback textarea，会被排除）。
+ *
+ *  【裸 contenteditable / role=textbox 候选除名（2026-10-14 j2736 实案定谳）】
+ *  Canvas（「写作」面板）的文档编辑器也是裸 contenteditable DIV，且 DOM 序在
+ *  composer 之前——面板一开，宽泛兜底抢先命中画布编辑器，派工全文被
+ *  selectAll+insertText 整段灌进写作文档（页面随即上报
+ *  /backend-api/conversation/message/writing-blocks），composer 一直空着、
+ *  发送钮候选全无，15s 重试循环反复重写画布。修法＝候选一律作用域进
+ *  composer（id 锚 / form[class*=composer] / textarea），画布编辑器结构性
+ *  不可能被选中；画布开着而 composer 缺席时 waitForInput 到点响亮失败并附
+ *  页面盘点（盘点顺带拍下画布编辑器真身，供下一轮取证转正）——绝不往
+ *  写作文档里灌字。 */
 const INPUT_CANDIDATES = [
   '#prompt-textarea',
   'form[class*="composer"] [contenteditable="true"]',
-  '[contenteditable="true"]',
-  '[role="textbox"]',
   'textarea',
 ];
 

@@ -38,7 +38,7 @@ _TOP_KEYWORDS = (
 _FIELD_KEYWORDS = (
     'prompt:', 'showprompt:', 'memory:', 'context:', 'scope:',
     'out:', 'in:', 'fallback:', 'resolve:',
-    'interrupt:', 'timeout:', 'max_tries:',
+    'interrupt:', 'timeout:', 'max_tries:', 'mode:',
 )
 
 
@@ -141,6 +141,10 @@ class ActionDef:
     context: Optional[str] = None
     interrupt: Optional[Any] = None
     resolve_args: List[str] = field(default_factory=list)
+    # 停止语义（2026-10-13 拍板「遗弃/接续」）：仅 @func 支持。遗弃（默认，
+    # 不写即遗弃）= 暂停时函数线程遗弃后台自灭、结果作废、续跑重算；接续 =
+    # 遗弃调用后台跑完，结果登记进接续登记簿，续跑直接取用不再重算。
+    mode: Optional[str] = None
 
 @dataclass
 class MethodDef:
@@ -648,6 +652,10 @@ def _parse_action_fields(block: Block) -> dict:
             # 保留原始 scope 字符串，去掉 'scope:' 前缀并去除两端空白
             raw_scope = line.strip()[len('scope:'):].strip()
             f['scope'] = raw_scope
+        elif normalized_line.startswith('mode:'):
+            # 停止语义（2026-10-13 拍板）：遗弃 / 接续，仅 @func 支持。
+            # 值域校验在 validate_action_syntax（解析打标、校验带行报错）。
+            f['mode'] = normalized_line[len('mode:'):].strip()
         elif normalized_line.startswith('in:'):
             rest = normalized_line[len('in:'):].strip()
             if not rest:
@@ -1762,6 +1770,46 @@ def validate_actor_souls(text: str, soul_exists: Optional[Callable[[str], bool]]
         raise ValueError(msg)
 
 
+def validate_retired_syntax(text: str) -> None:
+    """编译期拦截已退役语法（2026-10-11 双user 刀D，作者拍板「直接炸吧，我们
+    之后把老剧本也改掉就好了」——不设观察期）：
+
+    - human 的 `source:` 字段退役：user 是运行时登记的事实（类比 AI 席的
+      actor↔session 绑定），开演前在投影中心/侧栏绑定，剧本里不再写 user。
+      `source:0`（无管理员视角）一并退役——直接用 Actor 视角（这个角色能见到
+      的 scope），要看全场切上帝视角。
+    - meta 的 `owner` 键退役：同上，user_scope 从运行时登记账来。
+
+    normalize 前扫原始文本（行号对应用户所见，与 validate_actor_souls 同一
+    约定）；AI 的 source（模型名/source:main）**不退役**，本函数只拦 human 行。
+    全部错误一次列全（编译期校验哲学：能一次列全就一次列全）。"""
+    lines = text.split('\n')
+    errors = []
+    section = None          # 当前所在顶层区块名（meta/actors/其他）
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if not s or s.startswith('#') or s.startswith('//'):
+            continue
+        if raw[0] != ' ' and raw[0] != '\t':
+            m = re.match(r'^([A-Za-z_]\w*)\s*[：:]', s)
+            section = m.group(1).lower() if m else None
+            continue
+        if section == 'meta':
+            if re.match(r'^owner\s*=', s):
+                errors.append(
+                    f"meta 第 {idx + 1} 行: {s} → meta.owner 已退役。"
+                    f"user 是运行时登记的事实（投影中心登录后认领/绑定），剧本里不再写 user。")
+        elif section == 'actors':
+            if re.match(r'^human\s+', s) and re.search(r'\bsource\s*[：:]', s):
+                errors.append(
+                    f"actors 第 {idx + 1} 行: {s} → human 的 source 已退役。"
+                    f"user 是运行时登记的事实：开演前在投影中心/侧栏绑定，剧本里不再写 user；"
+                    f"「无管理员视角」直接用 Actor 视角（这个角色能见到的 scope），看全场切上帝视角。")
+    if errors:
+        raise ValueError("编译错误：剧本使用了已退役的 user 语法（双user 运行时登记制）。\n"
+                         + '\n'.join(errors))
+
+
 def validate_actor_sources(script, models: Optional[Dict[str, Any]] = None) -> None:
     """编译期校验 AI actor 的 source 字段是否为宿主可用模型（models 缺省/为空不校验；
     models 由宿主在 job_start/check 经协议参数注入——A2.1 宿主清单/模型注入通道）。
@@ -2188,7 +2236,9 @@ def validate_action_syntax(text: str, script: 'Script') -> None:
       ⑤ 变量名与 Python 保留字冲突（vars:/out: 目标/in: 左侧/for·par 循环变量）
     另：⑥ @notice 分级校验（空 prompt / out / resolve → error；惰性字段 /
     scope:self / 误填执行者 → warning 桶，见 add_warning）；⑦ @assign 空 out
-    → warning 桶（赋值节点什么都不赋值，运行时空过，多半不是本意）。
+    → warning 桶（赋值节点什么都不赋值，运行时空过，多半不是本意）；
+    ⑧ mode: 只认 遗弃 / 接续（2026-10-13 拍板）且仅 @func 支持——其他
+    执行者写了 mode 或 func 写了不认识的值，一律编译拒绝。
     行号对应用户原文（best-effort，解析后的归一文本与原文可能有空白差异）。"""
     errors: List[str] = []
     actors: Set[str] = set((script.actors or {}).keys())
@@ -2223,6 +2273,21 @@ def validate_action_syntax(text: str, script: 'Script') -> None:
     # ①②③⑤ 逐 action 检查
     for ad, ctx, chain in _iter_module_actions(script):
         loc_src = ''
+        # ⑧ mode: 值域与适用面（2026-10-13 拍板「遗弃/接续」停止语义）
+        mode = (getattr(ad, 'mode', None) or '').strip()
+        if mode:
+            if ad.executor_type != ExecutorType.FUNC:
+                errors.append(
+                    f'action "{ad.name}"（{ctx}）→ mode: 只有 @func 节点支持'
+                    f'（当前 @{str(ad.executor_type).split(".")[-1].lower()}）。'
+                    f'停止语义由引擎统一处理，其他执行者无需也不可声明 mode。'
+                )
+            elif mode not in ('遗弃', '接续'):
+                errors.append(
+                    f'action "{ad.name}"（{ctx}）→ mode: "{mode}" 不认识。'
+                    f'只认 遗弃 / 接续（不写默认遗弃）。遗弃=暂停时函数线程遗弃后台自灭、'
+                    f'结果作废、续跑重算；接续=遗弃调用后台跑完，续跑直接取用其结果不再重算。'
+                )
         # ① @func 必须带 模块别名.函数名
         if ad.executor_type == ExecutorType.FUNC:
             param = (ad.executor_param or '').strip()
@@ -2336,7 +2401,9 @@ def validate_action_syntax(text: str, script: 'Script') -> None:
             if (ad.fallback or '').strip():
                 _warn('fallback:', '公告节点无回答，永远不会失败跳转')
             if str(ad.scope or '').strip().lower() == 'self':
-                _warn('scope: self', '公告无发言者，self = 仅 meta.owner 可见')
+                # 文案随 owner 退役改口（2026-10-11 双user 刀D）：公告无发言者，
+                # self 无从收窄——行上三 scope 全空=全员可见（行协议拍板）。
+                _warn('scope: self', '公告无发言者，self 无从收窄（owner 已退役），落全员可见')
             if (ad.executor_param or '').strip():
                 _warn(f'执行者参数 (@notice({ad.executor_param}))',
                       '公告没有发言者，该参数被整体忽略')
@@ -2439,6 +2506,9 @@ def parse_script(text: str, base_dir: str = ".", models: Optional[Dict[str, Any]
 
     # 编译期 soul 校验：normalize 前扫原始文本（行号对应用户所见）
     validate_actor_souls(text, soul_checker)
+    # 编译期退役语法拦截（2026-10-11 双user 刀D）：human source / meta.owner
+    # 直接报错（user 是运行时登记事实），同样 normalize 前、行号对应用户所见。
+    validate_retired_syntax(text)
     raw_text = text   # 动作语法校验的行号定位用原文（normalize 前）
 
     # ── 前置标准化：消除语法糖、续行、裸动作等 ──
@@ -2503,17 +2573,21 @@ def parse_script(text: str, base_dir: str = ".", models: Optional[Dict[str, Any]
     # 运行时数据库路径统一由 FEMO_config.get_db_path() 解析
     # （get_user_dir()/user_data/memory/Chronica.wor）。
 
-    owner_val = script.meta.get('owner')
-    if not owner_val:
-        # owner 留空（缺失/空列表）→ 归属宿主清单的缺省用户（A2.1：
-        # 默认用户是宿主环境事实，不再是编译器写死；清单缺失回落 u001）
-        script.meta['owner'] = [host_manifest.default_user_id()]
-    elif isinstance(owner_val, (int, float)):
-        script.meta['owner'] = [str(owner_val)]
-    elif isinstance(owner_val, str):
-        script.meta['owner'] = [owner_val]
-    elif isinstance(owner_val, list):
-        script.meta['owner'] = [str(x) for x in owner_val]
+    # ━━━ 已退役·观察期（2026-10-11 双user 刀D）━━━ meta.owner 归一与缺省注入：
+    # owner 键已在 validate_retired_syntax 编译期报错（user 是运行时登记事实，
+    # 剧本不写 user），user_scope 从运行时登记账来（save_dialog._build_scope 的
+    # job_users）。原「owner 留空注入宿主清单缺省用户 u001」一并退役——缺省
+    # 注入会把退役的 owner 又从后门送回来。无报错数日后整段删除（含本注）。
+    # owner_val = script.meta.get('owner')
+    # if not owner_val:
+    #     script.meta['owner'] = [host_manifest.default_user_id()]
+    # elif isinstance(owner_val, (int, float)):
+    #     script.meta['owner'] = [str(owner_val)]
+    # elif isinstance(owner_val, str):
+    #     script.meta['owner'] = [owner_val]
+    # elif isinstance(owner_val, list):
+    #     script.meta['owner'] = [str(x) for x in owner_val]
+    # ━━━ 观察期退役段结束：meta.owner 归一 ━━━
 
     # 编译期校验 AI actor 的 source（宿主模型白名单；models=None 跳过）
     validate_actor_sources(script, models)

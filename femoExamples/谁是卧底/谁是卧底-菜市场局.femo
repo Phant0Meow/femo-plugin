@@ -30,7 +30,7 @@ actors:
   ai @王炸 = soul:uc_wang
   ai @出题官 = soul:uc_quizmaster, source:deepseek-official/deepseek-v4-flash
   ai @小白 = soul:the1stlittlesoul, source:main
-  human @猫猫 = soul:human, source:0
+  human @猫猫 = soul:human
 
 code:
   u = file:"undercover_utils.py"

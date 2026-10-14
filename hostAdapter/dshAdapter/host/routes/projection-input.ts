@@ -243,6 +243,9 @@ async function feedHumanNode(
     jobId: job.jobId,
     waitKey: waitKeyUsed,
     soul: job.waitingHuman?.waitScope?.[0] ?? 'human',
+    // actor 随行格（2026-10-10）：等待镜像里的执行者名（引擎报的权威），
+    // 只随信入账不路由；老引擎无此键时 undefined → 信封不带。
+    actor: job.waitingHuman?.actor,
     node: job.waitingHuman?.nodeName,
     text,
     variables,

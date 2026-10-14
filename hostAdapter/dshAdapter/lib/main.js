@@ -1157,9 +1157,9 @@ function diagTail(n) {
 
 // ../../femo2host/host/daemon-client.mjs
 import { spawn } from "node:child_process";
-import { closeSync, existsSync as existsSync2, mkdirSync as mkdirSync2, openSync, readFileSync as readFileSync2, unlinkSync as unlinkSync2, writeSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync as existsSync2, mkdirSync as mkdirSync2, openSync, readFileSync as readFileSync2, unlinkSync as unlinkSync2, writeSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { dirname as dirname4, join as join5 } from "node:path";
+import { delimiter, dirname as dirname4, isAbsolute, join as join5, sep } from "node:path";
 
 // ../../femo2host/host/hub-client.mjs
 import { readFileSync, statSync as statSync2 } from "node:fs";
@@ -1211,6 +1211,35 @@ var DOORBELL_PERIOD_MS = 1e4;
 var DAEMON_LOG_REL = join5("logs", "femo_daemon.log");
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+function findExecutableOnPath(name2, dirs) {
+  for (const dir of dirs) {
+    try {
+      const full = join5(dir, name2);
+      accessSync(full, constants.X_OK);
+      return full;
+    } catch {
+    }
+  }
+  return null;
+}
+function resolvePythonExe() {
+  const fromEnv = process.env.FEMO_PYTHON;
+  if (fromEnv) {
+    if (isAbsolute(fromEnv) || fromEnv.includes(sep)) return fromEnv;
+    return findExecutableOnPath(fromEnv, (process.env.PATH || "").split(delimiter).filter(Boolean)) ?? fromEnv;
+  }
+  const isWin = process.platform === "win32";
+  const names = isWin ? ["python.exe", "python3.exe", "python", "python3"] : ["python3", "python"];
+  const dirs = [
+    ...(process.env.PATH || "").split(delimiter).filter(Boolean),
+    ...isWin ? [] : ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+  ];
+  for (const name2 of names) {
+    const hit = findExecutableOnPath(name2, dirs);
+    if (hit) return hit;
+  }
+  return null;
 }
 function httpJson(base, pathAndQuery, { method = "GET", body, timeoutSec = 5 } = {}) {
   return new Promise((resolve2, reject) => {
@@ -1291,7 +1320,7 @@ var DaemonClient = class {
     this.hostManifestPath = opts.hostManifestPath || "";
     this.dataDir = opts.dataDir || "";
     this.pushUrl = opts.pushUrl || "";
-    this.pythonPath = opts.python ?? process.env.FEMO_PYTHON ?? "python";
+    this.pythonPath = opts.python ?? resolvePythonExe() ?? "python";
     this.onEvent = opts.onEvent;
     this.onEngineLine = opts.onEngineLine;
     this.onEngineStderr = opts.onEngineStderr;
@@ -1344,7 +1373,8 @@ var DaemonClient = class {
       { cwd: this.femoRoot, env, detached: true, windowsHide: true, stdio: ["ignore", logf, logf] }
     );
     child.unref();
-    this.log(`daemon spawned (pid=${child.pid}) log=${logPath}`);
+    child.on("error", (e) => this.log(`daemon \u62C9\u8D77\u5931\u8D25\uFF08python=${this.pythonPath}\uFF09\uFF1A${e?.message ?? e} \u2014\u2014 \u5F15\u64CE\u4E0D\u53EF\u7528\uFF1B\u88C5 python3\uFF08mac\uFF1Axcode-select --install \u6216 brew install python3\uFF09\u6216\u8BBE FEMO_PYTHON \u6307\u5230\u53EF\u7528\u89E3\u91CA\u5668\u540E\u91CD\u8BD5`));
+    this.log(`daemon spawned (pid=${child.pid ?? "\u672A\u8D77\uFF0C\u7B49 error \u843D\u75D5"}) log=${logPath}`);
   }
   /** 跨进程代拉意图锁（2026-09-28 镜窗成群事故）：hub.json 死账谁探到谁就想
    *  代拉，多客户端同刻齐醒就是一波孪生 daemon。锁文件 O_EXCL 建锁（驿站信柜
@@ -1569,14 +1599,16 @@ var DaemonClient = class {
     this._doorbellAbort = stopFlag;
     void (async () => {
       while (!stopFlag.stop) {
-        try {
-          await httpJson(
-            this._base,
-            "/engine/doorbell",
-            { method: "POST", body: { host: this.host, url: this.pushUrl }, timeoutSec: 5 }
-          );
-        } catch (e) {
-          this.log(`doorbell register failed: ${String(e.message ?? e).slice(0, 120)}`);
+        if (this._base) {
+          try {
+            await httpJson(
+              this._base,
+              "/engine/doorbell",
+              { method: "POST", body: { host: this.host, url: this.pushUrl }, timeoutSec: 5 }
+            );
+          } catch (e) {
+            this.log(`doorbell register failed: ${String(e.message ?? e).slice(0, 120)}`);
+          }
         }
         for (let i = 0; i < DOORBELL_PERIOD_MS / 100 && !stopFlag.stop; i++) await sleep(100);
       }
@@ -2136,13 +2168,17 @@ function femoSkillContent(femoRoot2) {
   return skillContentCache;
 }
 function installFemoSkill(ctx, femoRoot2) {
-  ctx.effect(() => installFemoRootSection(ctx) ?? (() => void 0), "femo-plugin: femo:root section");
-  installTipsSection(ctx);
   const inject2 = ctx.inject;
   if (typeof inject2 !== "function") {
-    console.log("[femo-plugin] femo skill: ctx.inject unavailable; /femo skill not registered");
+    console.log("[femo-plugin] femo skill: ctx.inject unavailable; /femo skill \u4E0E\u4E24\u6BB5\u63D0\u793A\u6BB5\u90FD\u672A\u6302\u8F7D");
     return;
   }
+  console.log("[femo-plugin] femo skill: waiting for ctx.systemPrompt \u2026");
+  inject2(["systemPrompt"], (child) => {
+    ctx.effect(() => installFemoRootSection(child) ?? (() => void 0), "femo-plugin: femo:root section");
+    installTipsSection(child);
+    console.log("[femo-plugin] femo:root / femo:tips sections installed (global)");
+  });
   console.log("[femo-plugin] femo skill: waiting for ctx.skills \u2026");
   inject2(["skills"], (child) => {
     const skills = child.skills;
@@ -4464,21 +4500,23 @@ var ApiRetryChain2 = class extends ApiRetryChain {
 var apiRetry2 = new ApiRetryChain2();
 
 // ../../femo2host/host/speech-core.mjs
-function humanSpeechArgs({ jobId, waitKey, soul, node, text, variables = {} }) {
+function humanSpeechArgs({ jobId, waitKey, soul, node, text, variables = {}, actor }) {
   const cleanVars = {};
   for (const [k, v] of Object.entries(variables ?? {})) {
     if (typeof v === "string" && v.trim().length > 0) cleanVars[k] = v.trim();
   }
+  const actorClean = String(actor ?? "").trim();
   return {
     job_id: jobId,
     wait_key: waitKey,
     soul: soul || "human",
     ...node ? { node } : {},
+    ...actorClean ? { actor: actorClean } : {},
     payload: text,
     body: { chat_text: text, ...Object.keys(cleanVars).length > 0 ? { variables: cleanVars } : {} }
   };
 }
-function executorSpeechArgs({ jobId, waitKey, soul = "main", node, output, steps, modelId }) {
+function executorSpeechArgs({ jobId, waitKey, soul = "main", node, output, steps, modelId, actor }) {
   const merged = (Array.isArray(steps) ? steps : []).map((s) => s && typeof s === "object" ? { ...s } : { reply: String(s ?? "") });
   if (merged.length > 0) {
     const last = merged[merged.length - 1];
@@ -4486,11 +4524,13 @@ function executorSpeechArgs({ jobId, waitKey, soul = "main", node, output, steps
   } else {
     merged.push({ step: 0, reply: output });
   }
+  const actorClean = String(actor ?? "").trim();
   return {
     job_id: jobId,
     wait_key: waitKey,
     soul,
     ...node ? { node } : {},
+    ...actorClean ? { actor: actorClean } : {},
     payload: output,
     body: {
       steps: merged,
@@ -4816,6 +4856,10 @@ function waitingHumanFromEvent(d) {
   return {
     waitKey: String(d.wait_key ?? ""),
     nodeName: typeof d.node_name === "string" ? d.node_name : void 0,
+    // actor（2026-10-10 随行格）：引擎报的执行者显示名，原样随行；交卷时
+    // 透传 post_speech 信封（mailbox.actor 只入账不路由）。老引擎无此键时
+    // 为 undefined，交卷侧自然不填。
+    actor: typeof d.actor_name === "string" && d.actor_name ? d.actor_name : void 0,
     context: typeof d.context === "string" ? d.context : "",
     memory: typeof d.memory === "string" ? d.memory : "",
     showprompt: typeof d.showprompt === "string" ? d.showprompt : void 0,
@@ -7931,6 +7975,9 @@ async function feedHumanNode(ctx, deps, mainSid, job, text, variables, debugLog)
     jobId: job.jobId,
     waitKey: waitKeyUsed,
     soul: job.waitingHuman?.waitScope?.[0] ?? "human",
+    // actor 随行格（2026-10-10）：等待镜像里的执行者名（引擎报的权威），
+    // 只随信入账不路由；老引擎无此键时 undefined → 信封不带。
+    actor: job.waitingHuman?.actor,
     node: job.waitingHuman?.nodeName,
     text,
     variables
@@ -8250,6 +8297,102 @@ var DIALOG_TIMEOUT_MS = 6e5;
 function b64(s) {
   return Buffer.from(String(s), "utf8").toString("base64");
 }
+async function pickFemoFileViaDialog(opts) {
+  if (process.platform === "darwin") return pickFemoFileViaDialogMac(opts);
+  return pickFemoFileViaDialogWindows(opts);
+}
+async function pickFemoFileViaDialogMac(opts) {
+  const { spawn: spawn2 } = await import("node:child_process");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const fs = await import("node:fs");
+  const po = path.join(os.tmpdir(), `femo-dialog-${process.pid}-${Date.now()}.po`);
+  let defaultName = opts.defaultName !== void 0 ? String(opts.defaultName) : "flow";
+  if (!/\.femo$/i.test(defaultName)) defaultName += ".femo";
+  const env = {
+    ...process.env,
+    FEMO_DIALOG_PO: po,
+    FEMO_DIALOG_TITLE: b64(opts.title),
+    FEMO_DIALOG_MODE: opts.mode === "save" ? "save" : "open",
+    FEMO_DIALOG_DEFAULT_NAME: b64(defaultName),
+    FEMO_DIALOG_DIR: b64(opts.initialDirectory ?? ""),
+    FEMO_DIALOG_HAS_DIR: opts.initialDirectory ? "1" : "0"
+  };
+  const child = spawn2("/usr/bin/osascript", ["-"], { env, detached: true, windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
+  child.stdin.end(macDialogAppleScript());
+  let errOut = "";
+  child.stderr.on("data", (c) => {
+    errOut += c.toString("utf8");
+  });
+  const timer = setTimeout(() => {
+    try {
+      child.kill();
+    } catch {
+    }
+  }, DIALOG_TIMEOUT_MS);
+  const code = await new Promise((resolve2) => {
+    child.on("close", (c) => {
+      clearTimeout(timer);
+      resolve2(c ?? 1);
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve2(-1);
+    });
+  });
+  let picked = null, cancel = false, asErr = "";
+  try {
+    const raw = fs.readFileSync(po, "utf8").trim();
+    if (raw.startsWith("ok ")) picked = Buffer.from(raw.slice(3).trim(), "base64").toString("utf8");
+    else if (raw === "cancel") cancel = true;
+    else if (raw.startsWith("err ")) asErr = Buffer.from(raw.slice(4).trim(), "base64").toString("utf8");
+  } catch {
+  }
+  if (picked) return picked;
+  if (cancel) return null;
+  if (code !== 0 && /user canceled|用户已取消/i.test(errOut)) return null;
+  const detail = [asErr, errOut.trim().slice(-400)].filter(Boolean).join(" | ");
+  throw new Error(`${opts.mode === "open" ? "pick-script" : "pick-save-path"} failed (exit ${String(code)})${detail ? `: ${detail}` : ""}`);
+}
+function macDialogAppleScript() {
+  return `set PO to (do shell script "printf %s $FEMO_DIALOG_PO")
+set T to (do shell script "printf %s $FEMO_DIALOG_TITLE | base64 -D")
+set M to (do shell script "printf %s $FEMO_DIALOG_MODE")
+try
+	tell me to activate
+end try
+try
+	set ospid to (do shell script "echo $PPID")
+	tell application "System Events" to set frontmost of (first process whose unix id is (ospid as integer)) to true
+end try
+try
+	set D to (do shell script "printf %s $FEMO_DIALOG_DEFAULT_NAME | base64 -D")
+	if (do shell script "printf %s $FEMO_DIALOG_HAS_DIR") is "1" then
+		set P to POSIX file (do shell script "printf %s $FEMO_DIALOG_DIR | base64 -D")
+		if M is "save" then
+			set f to choose file name with prompt T default name D default location P
+		else
+			set f to choose file with prompt T default location P
+		end if
+	else
+		if M is "save" then
+			set f to choose file name with prompt T default name D
+		else
+			set f to choose file with prompt T
+		end if
+	end if
+	do shell script "printf 'ok ' > " & quoted form of PO & " ; printf %s " & quoted form of (POSIX path of f) & " | base64 >> " & quoted form of PO
+	return "ok"
+on error e number n
+	if n is -128 then
+		do shell script "printf cancel > " & quoted form of PO
+	else
+		do shell script "printf 'err ' > " & quoted form of PO & " ; printf %s " & quoted form of (((e as text) & " (" & (n as text) & ")")) & " | base64 >> " & quoted form of PO
+	end if
+	error e number n
+end try
+`;
+}
 function dialogPinCs() {
   const cs = [
     "using System; using System.Runtime.InteropServices; using System.Text;",
@@ -8275,7 +8418,7 @@ function dialogPinCs() {
   ].join("\n");
   return Buffer.from(cs, "utf8").toString("base64");
 }
-async function pickFemoFileViaDialog(opts) {
+async function pickFemoFileViaDialogWindows(opts) {
   const { spawn: spawn2 } = await import("node:child_process");
   const dialogType = opts.mode === "open" ? "OpenFileDialog" : "SaveFileDialog";
   const defaultNameLine = opts.defaultName !== void 0 ? `$d.FileName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(String(opts.defaultName).replace(/\.femo$/i, ""))}')) + '.femo'` : void 0;

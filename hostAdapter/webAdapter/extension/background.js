@@ -472,6 +472,16 @@ if (!globalThis.__webPolling) {
   pollLoop();
 }
 
+// 首次指引按平台指路：macOS=双击 start-service.command（Finder 双击即开
+// Terminal），Windows=start-service.cmd。指 Windows 时反斜杠必须写成 \\ ——
+// 单反斜杠会被模板字面量当转义吃掉（旧版显示 bug，顺手修掉）。
+function firstRunLauncherPath() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  return /Macintosh|Mac OS X/i.test(ua)
+    ? 'femo-plugin/hostAdapter/webAdapter/start-service.command'
+    : 'femo-plugin\\hostAdapter\\webAdapter\\start-service.cmd';
+}
+
 // ── 一键拉起本地服务（侧栏/操作台共用，2026-09-30 抽单份）──────────────────
 // 先探 /health（活着就不惊动原生宿主），没活才走 Native Messaging。宿主侧
 // 幂等（已在跑直接回），这里再挡一道是为了省一次进程拉起的开销。
@@ -495,11 +505,12 @@ function launchLocalService(sendResponse) {
           // 扩展沙箱拿不到插件在磁盘上的位置，写死本机盘符就是假地址；锚定
           // femo-plugin 文件夹（下载/克隆仓库得到的那一层）才是对所有用户
           // 都成立的真话——盘符随各人安装位置变，从 femo-plugin 往下的每一
-          // 级对谁都一样。系统限制：原生宿主登记（写注册表+host manifest）
-          // 浏览器与扩展都做不到，只有本地服务自己能做——所以第一次必须由
-          // 人亲手双击 start-service.cmd 把服务拉起来（顺手完成登记），此后
-          // 一键启动才能靠 Native Messaging 把服务叫醒。
-          sendResponse({ ok: false, error: `${err.message}（原生宿主还没登记：由于系统限制，第一次必须由人亲手双击 femo-plugin\hostAdapter\webAdapter\start-service.cmd 启动一次本地服务（顺手自动登记）；之后就可以直接一键启动了）` });
+          // 级对谁都一样。系统限制：原生宿主登记（Windows 写注册表+
+          // host manifest，macOS 写 NativeMessagingHosts 目录）浏览器与扩展
+          // 都做不到，只有本地服务自己能做——所以第一次必须由人亲手双击
+          // 启动脚本把服务拉起来（顺手完成登记），此后一键启动才能靠
+          // Native Messaging 把服务叫醒。指路按平台分流（firstRunLauncherPath）。
+          sendResponse({ ok: false, error: `${err.message}（原生宿主还没登记：由于系统限制，第一次必须由人亲手双击 ${firstRunLauncherPath()} 启动一次本地服务（顺手自动登记）；之后就可以直接一键启动了）` });
           return;
         }
         sendResponse(reply ?? { ok: false, error: '原生宿主无回帧' });

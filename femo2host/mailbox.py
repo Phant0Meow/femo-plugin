@@ -22,7 +22,22 @@ system_require+context）、终局通知（收件+system_require+notice）；war
 驿站动词：post(信进站) / receive(客户到站收件) / drain_outgoing(寄件出站交
 远端) / mark_consumed(远端清账) / mark_dead(远端拒收，死信终态)。驿站不认识
 宿主实现细节，也不碰引擎。
-"""
+
+【actor 随行格（2026-10-10 拍板，作者原话方向「mailbox应该是找actor而不是找
+soul」）】post 另收可选 actor（剧本角色名，带 @ 或空）：只随信入账，**不参与
+路由**（收发仍按 target_host/target_sid/soul 对号）。立格动机：soul 格在实际
+信流里已三种混用（AI 料包=soul 正身；人类等待=scope 首人；重试牌=@角色名），
+角色名此前只活在面单/事件里，信封正身找不回——先把 actor 铺成随行第二身份词，
+各产信/交卷点能带就带，将来「改找 actor」时缝都在。八维度定稿原话不动，本段
+是旁注。
+
+【mailbox 全线找 actor + user 查账（2026-10-11 双user 刀C，作者拍板「引擎找
+Mailbox 只告诉他 actor 是谁……Mailbox 自己查账，去找正确的 User 投递」）】
+①收件过滤正身（_iter_receive_matches）加 actor 过滤词，与 soul 并列——信上
+actor 格从随行升正席，客户按 @actor 对号取信（人类 AI 无差别）；信无 actor
+格（旧信）不受该滤。②信封加 user 随行格（post 另收可选 user）：产信/投递层
+查演员登记账填入（引擎只报 actor 不背 user），人类信的投递终点=投影中心
+等待席按 user 点亮。八维度仍原样，user 与 actor 同为旁注随行格。"""
 
 import json
 import os
@@ -45,6 +60,17 @@ MAIN = 'main'
 ENGINE = 'engine'
 KINDS = ('context', 'speech', 'notice')
 STALE_LOCK_SECONDS = 10.0   # 锁龄超过此值判陈旧（正常持锁毫秒级；拖 2s 已是病态）
+
+# 信柜推醒（2026-10-14）：寄信（post）一拍就 set，同进程的出站轮询线程
+#   （femo_bridge._mailbox_poll_forever）用 wait(timeout) 代替死睡——人类交卷
+#   信从「平均等 0.25s 拍」变成毫秒级醒。跨进程老桥收不到 Event，wait 超时
+#   自然退回 0.5s 拍，行为零回归。
+_WAKE = __import__('threading').Event()
+
+
+def poke():
+    """信柜有新动作（寄信）→ 唤醒本进程出站轮询（有则醒，无则空 set）。"""
+    _WAKE.set()
 
 
 def _load():
@@ -174,7 +200,7 @@ def last_step_reply(steps):
 
 def post(*, job_id, soul, kind, payload, action, delivery, who_move,
          who_require, target_host, target_sid=None, node=None, ref=None,
-         subkind=None, body=None, push_extra=None):
+         subkind=None, body=None, push_extra=None, actor=None, user=None):
     """信进驿站。八字段一维一格，全部显式必填。随信说明书四件（均不参与路由）：
     subkind（'error'/'warning'，停下打包分桶）、body（speech 信的引擎交卷体
     完整字典 {steps, model_id?}（执行体；**末步 reply=台词**，output 字段已
@@ -185,7 +211,11 @@ def post(*, job_id, soul, kind, payload, action, delivery, who_move,
     push_extra（2026-09-24 面单入库：投递员上门时随包附上的面单
     {brief}/{retry}/…——**随信存储**，重投（retry_pending）据此重建完整包裹；
     旧洞=面单只活在产信现场闭包，重投裸信被宿主丢弃却记送达=信账两清）、
-    node。返回整封信。
+    node、
+    actor（2026-10-10 随行格：剧本角色名，带 @ 或空；见头注刀C 旁注——收件
+    过滤已认 actor）、
+    user（2026-10-11 刀C 随行格：收件人类 user id，产信/投递层查演员登记账
+    填入——引擎只报 actor；投递终点=投影中心按 user 点亮等待席）。返回整封信。
     【双词寻址（2026-09-26 引擎常驻化刀2）】target_sid=收件会话号（结构化
     第二词，随信入账）：收件方向的自取对号用（receive 按 it 对号），不搞
     「host:sid」地址拼词——拼词会漏进 dispatch_facts 把投影归属弄脏。
@@ -208,6 +238,8 @@ def post(*, job_id, soul, kind, payload, action, delivery, who_move,
         'target_sid': str(target_sid) if target_sid else None,  # 5b 收件会话号（刀2）
         'soul': soul,                  # 6
         'node': node,                  # 7
+        'actor': str(actor) if actor else None,   # 7b 随行格（刀C 起收件过滤可认）
+        'user': str(user) if user else None,      # 7c 随行格（驿站查账填，投递终点用）
         'payload': payload, 'ref': ref, 'subkind': subkind, 'body': body,
         'push_extra': push_extra,
         'status': 'pending',
@@ -236,6 +268,7 @@ def post(*, job_id, soul, kind, payload, action, delivery, who_move,
         raise RuntimeError(
             f"mailbox post failed: letter {letter['id']} lost after 3 attempts "
             f"(concurrent overwrite suspected)")
+    poke()   # 推醒出站轮询（2026-10-14）：同进程桥毫秒级来捞，不等 0.5s 拍
     return letter
 
 
@@ -281,11 +314,14 @@ def _sid_ok(letter, session) -> bool:
     return str(session) == str(lsid)
 
 
-def _iter_receive_matches(box, host, *, soul, kind, job_id, session, check_sid):
+def _iter_receive_matches(box, host, *, soul, kind, job_id, session, check_sid,
+                          actor=None):
     """收件过滤正身（2026-09-29 单源收编：receive/withdraw 此前各抄一遍过滤
     链，已在侧夜哨兵误醒事故里证明「谓词多一处抄写多一处漂移」）。锁内调用；
     yield 信本体——消费方在锁内改状态（receive）或取抄本（withdraw）。
-    check_sid=False 供投递员口（宿主级门牌，不做会话对号）。"""
+    check_sid=False 供投递员口（宿主级门牌，不做会话对号）。
+    actor（2026-10-11 刀C，作者拍板「mailbox 都是找 actor 的」）：给了就按信上
+    actor 格精确对号（@ 全名照抄）；信无 actor 格（旧信）不受该滤。"""
     for x in box['letters']:
         if x['status'] != 'pending' or x['action'] != 'receive':
             continue
@@ -294,6 +330,8 @@ def _iter_receive_matches(box, host, *, soul, kind, job_id, session, check_sid):
         if check_sid and not _sid_ok(x, session):
             continue
         if soul is not None and x['soul'] != soul:
+            continue
+        if actor is not None and (x.get('actor') or None) != actor:
             continue
         if kind is not None and x['kind'] != kind:
             continue
@@ -304,20 +342,22 @@ def _iter_receive_matches(box, host, *, soul, kind, job_id, session, check_sid):
         yield x
 
 
-def receive(host, *, soul=MAIN, kind=None, job_id=None, session=None):
+def receive(host, *, soul=MAIN, kind=None, job_id=None, session=None,
+            actor=None):
     """客户到站收件：取走 action='receive' 且属于自己（target_host 精确匹配）
-    的待取信（取走即记送达）。soul/kind/job_id=None 表示不过滤。job_id 过滤
-    供宿主「代取」口用（桥 collect_notices）：只取本 Job 的信包——宿主崩溃
+    的待取信（取走即记送达）。soul/kind/job_id/actor=None 表示不过滤。job_id
+    过滤供宿主「代取」口用（桥 collect_notices）：只取本 Job 的信包——宿主崩溃
     在取件前时旧 Job 的信压站，不过滤会在下一次停下时被一并捞走串场。
     session（刀2 自取对号）：信带会话号须精确相等才中、信无号宿主级匹配
-    （见 _sid_ok）。滞留件按放行规则（同 Job 同 soul 的急件在箱即解禁，与
-    job_id 过滤天然相容：滞留件本来就只被本 Job 的急件放行）。"""
+    （见 _sid_ok）。actor（刀C）：按 @actor 对号（见 _iter_receive_matches）。
+    滞留件按放行规则（同 Job 同 soul 的急件在箱即解禁，与 job_id 过滤天然
+    相容：滞留件本来就只被本 Job 的急件放行）。"""
     out = []
     with _locked():
         box = _load()
         for x in _iter_receive_matches(box, host, soul=soul, kind=kind,
                                        job_id=job_id, session=session,
-                                       check_sid=True):
+                                       check_sid=True, actor=actor):
             x.update(status='delivered', sent_at=time.strftime('%Y-%m-%d %H:%M:%S'), sent_via=host)
             out.append(dict(x))
         if out:
@@ -325,7 +365,7 @@ def receive(host, *, soul=MAIN, kind=None, job_id=None, session=None):
     return out
 
 
-def withdraw(host, *, soul=MAIN, job_id=None, session=None):
+def withdraw(host, *, soul=MAIN, job_id=None, session=None, actor=None):
     """投递员取包（system_push 专用，2026-09-16 上门投递落地）：取出本宿主
     的待取信（急件+已放行滞留件，过滤口径与 receive 完全一致）但**不改状态**——
     信仍在柜中 pending；投递员送达（宿主回执）后逐封 mark_delivered(id,
@@ -333,13 +373,13 @@ def withdraw(host, *, soul=MAIN, job_id=None, session=None):
     与 receive 的分工：receive=客户到站取走即记送达（客户亲手拿走）；
     withdraw=投递员先抄走包裹去送、送达才记账（送丢了柜里还有底）。
     session（刀2）：投递员是宿主自己的腿、门是宿主级的（会话级门牌第 2 步
-    登记簿才有）——缺省不过滤，**不做** receive 的严格对号。"""
+    登记簿才有）——缺省不过滤，**不做** receive 的严格对号。actor（刀C）同款。"""
     out = []
     with _locked():
         box = _load()
         for x in _iter_receive_matches(box, host, soul=soul, kind=None,
                                        job_id=job_id, session=None,
-                                       check_sid=False):
+                                       check_sid=False, actor=actor):
             out.append(dict(x))
     return out
 
@@ -381,14 +421,17 @@ def drain_outgoing(host, only_job_ids=None, all_hosts=False):
 
 
 def pending_out_by_ref(ref):
-    """出站口「同凭据在柜未捞」查询（2026-10-08 寄出帧重发的幂等闸配套）：
-    回执丢失/迟到的寄件方重发同一 wait_key 时，若第一封还在柜里 pending 没
-    被任何桥捞出站，就不该叠第二封——返回在柜信 id，没有则 None。只查不改，
-    锁内快照；信被捞出站（delivered）后即视作「已出门」，再查为 None。"""
+    """出站口「同凭据在途」查询（2026-10-08 寄出帧重发的幂等闸配套；
+    2026-10-14 口径放宽）：回执丢失/迟到的寄件方重发同一 wait_key 时，
+    只要第一封还没被引擎清账（pending 在柜 / delivered 已出门未 consumed），
+    就不该叠第二封——桥毫秒级（poke 后）就把信捞成 delivered，旧口径只查
+    pending 等于没闸（j2735 _68/_71 双投实锤）。返回在途信 id，没有则 None。
+    只查不改，锁内快照；consumed（引擎真吃掉）/dead（死信）不算在途——
+    那时的重发是引擎已消费后的迟到信，human_input 的活跃校验 409 拒收兜底。"""
     with _locked():
         box = _load()
         for x in box['letters']:
-            if x['status'] == 'pending' and x['action'] == 'send' \
+            if x['status'] in ('pending', 'delivered') and x['action'] == 'send' \
                     and x.get('ref') == ref:
                 return x['id']
     return None
@@ -493,6 +536,8 @@ def main():
     p = sub.add_parser('receive', help='客户到站收件（JSON 到 stdout）')
     p.add_argument('--host', required=True)
     p.add_argument('--soul', default=MAIN, help='客户过滤；--soul all 不过滤')
+    p.add_argument('--actor', default=None,
+                   help='按 @actor 对号（刀C；@ 全名照抄，不带=不过滤）')
     p.add_argument('--kind', default=None, help='内容类型过滤')
     p.add_argument('--job', default=None, type=int,
                    help='只取该 Job 的信（桥 collect_notices 代取口同款过滤）')
@@ -518,7 +563,8 @@ def main():
     args = ap.parse_args()
     if args.cmd == 'receive':
         out = receive(args.host, soul=None if args.soul == 'all' else args.soul,
-                      kind=args.kind, job_id=args.job, session=args.session)
+                      kind=args.kind, job_id=args.job, session=args.session,
+                      actor=args.actor)
         print(json.dumps(out, ensure_ascii=False, indent=1))
     elif args.cmd == 'send':
         body = None

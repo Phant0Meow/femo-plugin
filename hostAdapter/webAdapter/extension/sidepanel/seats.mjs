@@ -10,6 +10,7 @@ import { $, escapeHtml, shortId, createToast } from '../../shared/dom.mjs';
 import { createRepaintGuard } from '../../shared/guard.mjs';
 import { seatState, bindRefusal } from '../../shared/seats-core.mjs';
 import { bg, getState, requestRefresh } from './conn.mjs';
+import { bindDotReconnect } from './reconnect.mjs';
 
 const seatsEl = $('#seats');
 const toast = createToast($('#toast'));
@@ -80,27 +81,12 @@ document.addEventListener('click', async ev => {
   requestRefresh();
 });
 
+// 状态点点击=手动重连（流程住 reconnect.mjs，灵魂/演员两页共吃一份——
+// 2026-10-10 演员页落地时抽出防漂移）。灰点（离线）是主用例；在线/运行中的
+// 点强探也无害（结果只是刷新账本）。
+bindDotReconnect(seatsEl, toast);
+
 seatsEl.addEventListener('click', async ev => {
-  // 状态点点击 = 手动重连：当场探一轮（补注入绕过限流）+ 刷新席位账。
-  // 灰点（离线）是主用例；在线/运行中的点强探也无害（结果只是刷新账本）。
-  const dot = ev.target.closest('[data-act="reconnect"]');
-  if (dot) {
-    dot.style.pointerEvents = 'none';
-    toast('重连中：正在重新探活所有会话页…');
-    const r = await bg({ type: 'web-reconnect' }).catch(e => ({ ok: false, error: String(e) }));
-    if (r?.ok) {
-      const all = r.seats ?? [];
-      const online = all.filter(x => x.online).length;
-      const dormant = all.filter(x => x.present && !x.online).length;
-      const total = all.length;
-      toast(`重连完成：${online}/${total} 席在线${dormant ? `（另有 ${dormant} 席休眠——网页开着，轮到发言自动唤醒）` : ''}${online + dormant < total ? '——仍没开网页的席位请把对应会话页打开' : ''}`);
-    } else {
-      toast(`重连失败：${r?.error ?? '?'}`, true);
-    }
-    dot.style.pointerEvents = '';
-    requestRefresh();
-    return;
-  }
   const btn = ev.target.closest('button');
   if (!btn) return;
   btn.blur(); // 动作后焦点交还：防「焦点在按钮上」把重画护栏挡死（实测坑）

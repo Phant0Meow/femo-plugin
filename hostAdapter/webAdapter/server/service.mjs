@@ -37,16 +37,23 @@ import { createCanvasSupport } from './canvas.mjs';
 import { parseSessionRef, siteById } from '../sites.mjs';
 import { jobIdFromRunResult } from '../shared/run-core.mjs';
 import { registerNativeHost, extensionIdFromKey } from '../native/register-core.mjs';
-import { ensureBridgeReady, requestDaemonShutdown, fetchDaemonSettings, setDaemonSetting, probeDaemon } from '../../../femo2host/host/daemon-client.mjs';
+import { ensureBridgeReady, requestDaemonShutdown, fetchDaemonSettings, setDaemonSetting, probeDaemon, resolvePythonExe } from '../../../femo2host/host/daemon-client.mjs';
 import { readHubInfo } from '../../../femo2host/host/hub-client.mjs';
 import { pickFemoFileViaDialog } from '../../../femo2host/femoGenConnector/file-dialogs.mjs';
-import { buildToolSpecs, createBridgeToolImpls, createMountState, scriptActorSouls } from '../../../femo2host/host/tools-core.mjs';
-import { preferenceSet, preferencesView, readJobCast } from '../../../femo2host/host/cast-core.mjs';
+import { buildToolSpecs, createBridgeToolImpls, createMountState, scriptActorSouls, scriptActors, actorBindingDeltas } from '../../../femo2host/host/tools-core.mjs';
+import { preferenceSet, preferencesView, readJobCast, readJobActorCast } from '../../../femo2host/host/cast-core.mjs';
+import { actorPreferenceSet, actorPreferencesView } from '../../../femo2host/host/actor-core.mjs';
 
 const TAG = '[web]';
 const PORT = Number(process.env.FEMO_WEB_PORT || 8796);
 const POLL_MAX_MS = 25_000;
 const FRAME_CAP_PER_CONN = 64; // 失联连接的下行帧积压上限（旧帧丢弃并留痕，别无声膨胀）
+
+// python 解释器唯一口径（公共层 resolvePythonExe）：FEMO_PYTHON env > python3 >
+// python。2026-10-10 mac 实案：mac 缺省无 python，spawn('python') ENOENT 且
+// 无人接 error 直接崩服务——启动时就解析一次并大声报告，找不到不崩（引擎面
+// 不可用但服务本体/扩展协议照常），拉起侧 error 兑底留痕。
+const PYTHON_EXE = resolvePythonExe();
 
 // ── 数据根（2026-09-25 用户拍板：全宿主公用一个 world）────────────────
 // 缺省**不设** FEMO_DATA_DIR——桥与 python 侧走缺省分支 <femoRoot>/user_data
@@ -90,11 +97,14 @@ if (process.env.FEMO_DATA_DIR) {
 } else {
   try {
     const sum = registerNativeHost();
-    log(`原生宿主已登记（自动，幂等）：extId=${sum.extId}${sum.compiled ? '（web-launcher.exe 已重编）' : ''} manifest=${sum.hostManifestPath}`);
+    log(`原生宿主已登记（自动，幂等）：extId=${sum.extId}${sum.compiled ? '（web-launcher.exe 已重编）' : ''} manifest=${sum.hostManifestPath}${Array.isArray(sum.registered) && sum.registered.length ? `；登记点 ${sum.registered.length} 处` : ''}`);
   } catch (e) {
     log(`原生宿主自动登记失败（侧栏一键启动将不可用）：${String(e?.message ?? e).slice(0, 300)}`);
   }
 }
+log(PYTHON_EXE
+  ? `python 解释器：${PYTHON_EXE}`
+  : '没找到 python3/python（FEMO_PYTHON 也未设）：引擎拉不起来——装 python3（mac：xcode-select --install 或 brew install python3）或设 FEMO_PYTHON 后重启；服务本体照常起，引擎面不可用');
 
 // ── 扩展下行连接账（长轮询）────────────────────────────────────────────
 /** connId → { frames: object[], waiter?: {resolve, timer} } */
@@ -230,9 +240,17 @@ const gate = createWakeGate({
  *  （请台开新页）；在册但离线=多半被浏览器冻结了（请台 reload 叫醒）——两态都
  *  进唤醒闸排队、等上线再发话，等不到才大声报错（引擎挂起可续：唤醒网页后
  *  「继续」即可重演该节点）。 */
-async function resolveSeat(jobId, soul) {
+async function resolveSeat(jobId, soul, actor) {
   let entry;
-  if (Number(jobId) > 0) {
+  // 【演员账优先（2026-10-10「mailbox 认演员」）】本场开演定格演员账按 @actor
+  // 查得到就用它（演出中冻结——改绑下次 job 才生效）；查不到回落 cast 老路。
+  // actor 键恒 @ 全名（@ 纪律：不去也不加）。
+  const actorKey = String(actor ?? '').trim();
+  if (Number(jobId) > 0 && actorKey) {
+    const jobActorCast = await readJobActorCast(REPO_ROOT, Number(jobId));
+    entry = jobActorCast[actorKey];
+  }
+  if (!entry && Number(jobId) > 0) {
     const jobCast = await readJobCast(REPO_ROOT, Number(jobId));
     entry = jobCast?.[String(soul)];
   }
@@ -292,7 +310,7 @@ const rt = createFemoRuntime({
 // ── 主Agent工具（公共层全套直连桥；操作台是本宿主的「手」）──────────────────
 const spawnPython = (cliArgs, timeoutMs) => new Promise((resolve, reject) => {
   import('node:child_process').then(({ spawn }) => {
-    const p = spawn(process.env.FEMO_PYTHON ?? 'python', cliArgs, {
+    const p = spawn(PYTHON_EXE ?? 'python', cliArgs, {
       cwd: REPO_ROOT,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -308,7 +326,7 @@ const spawnPython = (cliArgs, timeoutMs) => new Promise((resolve, reject) => {
 
 const debugSpawnProc = async ({ argv, cwd, env, onStderrLine, onStdoutChunk }) => {
   const { spawn } = await import('node:child_process');
-  const p = spawn(process.env.FEMO_PYTHON ?? 'python', argv, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(PYTHON_EXE ?? 'python', argv, { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   p.stdout.on('data', c => onStdoutChunk?.(c.toString('utf8')));
   p.stderr.on('data', c => {
     for (const line of c.toString('utf8').split(/\r?\n/)) {
@@ -405,15 +423,24 @@ async function engineBaseInfo(req) {
 }
 
 /** 席位展示账（/seats 与 /seats/attendance 共吃）：物理席位账 + hub 偏好账的
- *  soul 展示镜像拼合——供席位卡名牌显示。运行前点名的对账不在这算：attendance
- *  按挂载剧本要的灵魂 × 角色账逐魂另判（2026-09-30 三态对账，见其路由注释）。 */
+ *  soul 展示镜像 + 演员绑定账的 actor 展示镜像拼合——供席位卡名牌显示。
+ *  两本账是两条并行线（soul=用哪个灵魂设定演；actor=戏里这个角色由谁演，键带
+ *  @ 全名），各认各的 host+sid。运行前点名的对账不在这算：attendance 按挂载
+ *  剧本另判（2026-09-30 三态对账；2026-10-10 演员校验见其路由注释）。 */
 async function seatsView() {
-  const view = await preferencesView(REPO_ROOT).catch(() => ({ bindings: {} }));
+  const [view, actorView] = await Promise.all([
+    preferencesView(REPO_ROOT).catch(() => ({ bindings: {} })),
+    actorPreferencesView(REPO_ROOT),
+  ]);
   const soulBySession = {};
   for (const [soul, b] of Object.entries(view.bindings ?? {})) {
     if (b?.host === HOST_NAME && b?.sid) soulBySession[String(b.sid)] = String(soul);
   }
-  return rt.seats.list(soulBySession);
+  const actorBySession = {};
+  for (const [actor, b] of Object.entries(actorView.bindings ?? {})) {
+    if (b?.host === HOST_NAME && b?.sid) actorBySession[String(b.sid)] = String(actor);
+  }
+  return rt.seats.list(soulBySession, actorBySession);
 }
 
 /** 最近一次扩展注册（席位账刷新）的时刻：/seats/attendance 等它推进 =
@@ -753,6 +780,54 @@ const server = createServer(async (req, res) => {
       log(`seats: bind ${sessionId.slice(0, 8)}… soul=${soul || '(解绑)'}（hub 正身）`);
       return json(res, 200, { ok: true, hub: true });
     }
+    if (req.method === 'POST' && path === '/seats/actor-bind') {
+      // 绑演员（2026-10-10）：演员绑定账（actor↔会话/人类）——正身住 hub
+      // actor-preferences.json（actor-core 读写），键=@actor 全名照抄（@ 是
+      // 名字的一部分）。本宿主 AI 会话绑演员一律 type='ai'（host+sid 是正身；
+      // human 绑定与 user id 是别的入口的事）。
+      // 校验口径与灵魂不同（用户拍板「以 femo 脚本为先」）：**先看已挂载脚本
+      // 的演员表**——绑了剧本里没有的演员=绑错名字，报错拦下；没挂载脚本时不
+      // 校验照绑（先绑后挂也合法，挂载后点名会再对）。少绑的处置在点名/运行
+      // 侧（warning 不拦运行），这条路径只管「绑的这个名字真不真」。
+      const body = await readJson(req);
+      const sessionId = String(body.sessionId ?? '');
+      const actor = String(body.actor ?? '').trim();
+      if (!rt.seats.bySession(sessionId)) return json(res, 404, { ok: false, error: `seat not found: ${sessionId}` });
+      if (actor && !actor.startsWith('@')) {
+        return json(res, 400, { ok: false, error: `演员名要带 @ 开头（@ 是名字的一部分）：收到 "${actor}"` });
+      }
+      if (actor) {
+        const mounted = impls.mounts.get();
+        if (mounted?.femoText) {
+          const declared = new Set(scriptActors(mounted.femoText).map(a => a.actor));
+          if (!declared.has(actor)) {
+            const list = [...declared].join('、') || '（这个剧本的 actors 区没有角色）';
+            return json(res, 404, { ok: false, error: `演员 ${actor} 不在已挂载剧本的演员表里。剧本里有：${list}` });
+          }
+        } else {
+          log(`seats: actor-bind 未挂载脚本，跳过演员表核查（actor=${actor}）`);
+        }
+      }
+      let out;
+      try {
+        out = await actorPreferenceSet(REPO_ROOT, HOST_NAME, sessionId, actor || null, { type: actor ? 'ai' : '' });
+      } catch (e) {
+        return json(res, 502, { ok: false, error: `hub 演员绑定账不可达：${String(e).slice(0, 120)}` });
+      }
+      if (out?.ok !== true) return json(res, 409, { ok: false, error: out?.error ?? '演员绑定被 hub 拒绝' });
+      // 同一会话只该有一格（hub 退票按 sid 精确删格）：旧裸 id 格顺手清（同
+      // /seats/bind 的既定处置；演员账今日立账即用引用形态，纯防患）。
+      const bareActor = parseSessionRef(sessionId)?.sessionId;
+      if (bareActor && bareActor !== sessionId) {
+        try {
+          await actorPreferenceSet(REPO_ROOT, HOST_NAME, bareActor, null);
+        } catch (e) {
+          log(`seats: actor-bind 旧裸 id 格清理失败（下次绑定/解绑重试）：${String(e).slice(0, 120)}`);
+        }
+      }
+      log(`seats: actor-bind ${sessionId.slice(0, 8)}… actor=${actor || '(解绑)'}（hub 正身）`);
+      return json(res, 200, { ok: true, hub: true });
+    }
     if (req.method === 'POST' && path === '/seats/main') {
       const body = await readJson(req);
       const r = rt.seats.setMain(body.sessionId ?? null);
@@ -843,7 +918,19 @@ const server = createServer(async (req, res) => {
           }
         }
       }
-      return json(res, 200, { ok: true, refreshed: lastRegisterAt > before, seats: await seatsView(), needed });
+      // 演员绑定账对账（2026-10-10，用户拍板「以 femo 脚本为先」）：全量演员表
+      // （scriptActors，ai/human 都算，source:main 也在内）× 演员绑定账全账
+      // （跨宿主——演员可以绑给任何宿主的会话或人类）。多绑（账里有、脚本没有）
+      // = error 行进缺席数组拦运行（绑定侧本该拦住，多半是换了剧本没清旧绑）；
+      // 少绑（脚本要、账里没有）= warning **不拦运行**（判据与文案唯一活在
+      // shared/seats-core，引擎的四桶分类住引擎进程内，宿主侧校验照例不引引擎件）。
+      const actorNeeds = mounted ? scriptActors(mounted.femoText) : [];
+      let actorCheck = { errors: [], warnings: [] };
+      if (actorNeeds.length) {
+        const actorView = await actorPreferencesView(REPO_ROOT);
+        actorCheck = actorBindingDeltas(actorNeeds, Object.keys(actorView.bindings ?? {}));
+      }
+      return json(res, 200, { ok: true, refreshed: lastRegisterAt > before, seats: await seatsView(), needed, actorCheck });
     }
     if (req.method === 'POST' && path === '/seats/deliver') {
       // 手工发消息（侧栏「手动发消息」/操作台测试）：走与引擎下发同一条下行帧通道，
@@ -1011,9 +1098,15 @@ server.on('error', err => {
   if (err?.code === 'EADDRINUSE') {
     // 端口被占=旧的服务进程还活着（EADDRINUSE 时新代码没接手，旧进程继续跑
     // 旧逻辑——绑定类修复「改了没生效」多半是它）。给出明白话，别甩调用栈。
+    // 2026-10-10 mac 实案：提示曾写死 PowerShell，mac 上无法照做——按平台分流。
     console.error(`${TAG} 端口 ${PORT} 已被占用：旧的服务进程还在跑。`);
-    console.error(`${TAG} 处置：关掉旧的服务窗口；或 PowerShell 执行`);
-    console.error(`${TAG}   Get-NetTCPConnection -LocalPort ${PORT} -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }`);
+    if (process.platform === 'win32') {
+      console.error(`${TAG} 处置：关掉旧的服务窗口；或 PowerShell 执行`);
+      console.error(`${TAG}   Get-NetTCPConnection -LocalPort ${PORT} -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }`);
+    } else {
+      console.error(`${TAG} 处置：关掉旧的服务窗口（原来那个终端）；或终端执行`);
+      console.error(`${TAG}   lsof -ti tcp:${PORT} -sTCP:LISTEN | xargs kill`);
+    }
     console.error(`${TAG} 然后重新启动本服务。`);
     process.exit(1);
   }

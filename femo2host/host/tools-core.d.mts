@@ -26,6 +26,17 @@ export declare function normalizeChronicaOpts(args: Record<string, unknown>): {
 export declare function chronicaCliArgs(opts: { show?: number; list?: number; scope?: boolean; full?: boolean }): string[]
 export declare function validateSoulCreate(args: Record<string, unknown>): string | null
 
+/** 剧本演员表解析（actors 区全量，actor 带 @ 全名；见 tools-core.mjs）。 */
+export interface ScriptActorEntry {
+  actor: string
+  kind: 'ai' | 'human'
+}
+export declare function scriptActors(femoText: unknown): ScriptActorEntry[]
+export declare function actorBindingDeltas(actors: ScriptActorEntry[], boundActorNames: unknown): {
+  errors: string[]
+  warnings: string[]
+}
+
 /** 挂载状态（运行时内一份）。 */
 export interface MountState {
   get(): { femoText: string; scriptPath?: string; baseDir?: string; scriptName: string } | undefined

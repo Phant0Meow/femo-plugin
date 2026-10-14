@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { seatState, offlineRollCall, attendanceRefusal } from '../shared/seats-core.mjs';
+import { seatState, offlineRollCall, attendanceRefusal, actorBindRefusal, actorWarningNotice } from '../shared/seats-core.mjs';
 
 test('seatState 四态：忙 > 在线 > 休眠 > 网页未打开', () => {
   assert.deepEqual(seatState({ busy: true, online: true, present: true }), { key: 'run', label: '运行中' });
@@ -131,4 +131,40 @@ test('总文案：总起一行 + 序号行间空行，每个缺席灵魂一条�
   assert.equal(items.length, 2, '每个缺席灵魂独占一条');
   assert.ok(items[0].startsWith('1. '), '首条带序号 1');
   assert.ok(items[1].startsWith('2. '), '次条带序号 2');
+});
+
+// ── 演员绑定账对账（2026-10-10，用户拍板「以 femo 脚本为先」）────────────────
+// 判据与灵魂不同：多绑（账里有、脚本没有）=error 拦运行；少绑=warning 不拦。
+
+test('演员点名：多绑进缺席数组（拦），少绑只走 warning 不拦', () => {
+  const actorCheck = {
+    errors: ['绑定的演员 @幽灵 不在剧本演员表里——检查名字（演员名带 @，照剧本里写的那样）'],
+    warnings: ['演员 @2号 还没绑定——轮到它时按缺员处置'],
+  };
+  const out = offlineRollCall([], [], actorCheck);
+  assert.equal(out.length, 1, '只有多绑那一行进拦行');
+  assert.ok(out[0].includes('@幽灵'));
+});
+
+test('演员点名：actorCheck 缺省/空两桶=零影响（灵魂判据零回归）', () => {
+  assert.deepEqual(offlineRollCall([], [{ actor: 'AI1', soul: 'ai4', bound: 'web', online: true }]), []);
+  assert.deepEqual(offlineRollCall([], [], { errors: [], warnings: [] }), []);
+  assert.deepEqual(offlineRollCall([], [], undefined), []);
+});
+
+test('演员绑定前拦截：空名/不带 @ 都拦，带 @ 放行', () => {
+  assert.equal(actorBindRefusal(''), '先填演员名（带 @，如 @玩家1）');
+  assert.equal(actorBindRefusal('   '), '先填演员名（带 @，如 @玩家1）');
+  assert.ok(actorBindRefusal('玩家1')?.includes('带 @ 开头'));
+  assert.equal(actorBindRefusal('@玩家1'), null);
+  assert.equal(actorBindRefusal('@1号'), null);
+});
+
+test('演员少绑提醒总文案：空=空串；有序号行且自带「不拦运行」', () => {
+  assert.equal(actorWarningNotice([]), '');
+  assert.equal(actorWarningNotice(undefined), '');
+  const text = actorWarningNotice(['演员 @1号 还没绑定——轮到它时按缺员处置', '演员 @2号 还没绑定——轮到它时按缺员处置']);
+  assert.ok(text.startsWith('演员绑定提醒（不拦运行）'));
+  assert.ok(text.includes('1. 演员 @1号'));
+  assert.ok(text.includes('2. 演员 @2号'));
 });

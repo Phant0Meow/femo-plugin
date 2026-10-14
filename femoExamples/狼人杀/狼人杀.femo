@@ -1,7 +1,6 @@
 meta:
   name = 狼人杀
   version = 1.0
-  owner = 001
   session = new
   output_style = |
     这是一局狼人杀游戏！你的身份牌决定了你所在的阵营，你要动脑子，努力让自己的阵营获胜。你要努力赢！
@@ -15,7 +14,7 @@ meta:
 actors:
   ai @Eve = soul:the1stlittlesoul
   ai @小猫咪 = soul:littlecat
-  human @人 = soul:human, source:0
+  human @人 = soul:human
   ai @小机 = soul:debugcoder1
   ai @小灵 = soul:debugcoder2
   ai @Portia = soul:Portia

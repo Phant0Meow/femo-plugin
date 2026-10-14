@@ -34,25 +34,30 @@ export function lastStepReply(steps) {
 }
 
 /** 人类席交卷信封（post_speech 参数）。soul 缺省 'human'；dsh 传等待 scope
- *  首选、投影页传引擎报的执行者名——soul 只进驿站账本，引擎路由只认 ref。 */
-export function humanSpeechArgs({ jobId, waitKey, soul, node, text, variables = {} }) {
+ *  首选、投影页传引擎报的执行者名——soul 只进驿站账本，引擎路由只认 ref。
+ *  actor（2026-10-10 随行格）：剧本角色名，可选；只随信入账不路由（mailbox
+ *  头注旁注），不带则信封无此格——老调用方零改动。 */
+export function humanSpeechArgs({ jobId, waitKey, soul, node, text, variables = {}, actor }) {
   const cleanVars = {}
   for (const [k, v] of Object.entries(variables ?? {})) {
     if (typeof v === 'string' && v.trim().length > 0) cleanVars[k] = v.trim()
   }
+  const actorClean = String(actor ?? '').trim()
   return {
     job_id: jobId,
     wait_key: waitKey,
     soul: soul || 'human',
     ...(node ? { node } : {}),
+    ...(actorClean ? { actor: actorClean } : {}),
     payload: text,
     body: { chat_text: text, ...(Object.keys(cleanVars).length > 0 ? { variables: cleanVars } : {}) },
   }
 }
 
 /** 执行体（主Agent/AI 角色）交卷信封（post_speech 参数）。output 参数=台词
- *  文本（构造时合并进末步 reply，信封上不再有 output 字段）；steps 可不给。 */
-export function executorSpeechArgs({ jobId, waitKey, soul = 'main', node, output, steps, modelId }) {
+ *  文本（构造时合并进末步 reply，信封上不再有 output 字段）；steps 可不给。
+ *  actor（2026-10-10 随行格）：可选，剧本角色名；不带则信封无此格。 */
+export function executorSpeechArgs({ jobId, waitKey, soul = 'main', node, output, steps, modelId, actor }) {
   const merged = (Array.isArray(steps) ? steps : [])
     .map(s => (s && typeof s === 'object' ? { ...s } : { reply: String(s ?? '') }))
   if (merged.length > 0) {
@@ -61,11 +66,13 @@ export function executorSpeechArgs({ jobId, waitKey, soul = 'main', node, output
   } else {
     merged.push({ step: 0, reply: output })
   }
+  const actorClean = String(actor ?? '').trim()
   return {
     job_id: jobId,
     wait_key: waitKey,
     soul,
     ...(node ? { node } : {}),
+    ...(actorClean ? { actor: actorClean } : {}),
     payload: output,
     body: {
       steps: merged,

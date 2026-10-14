@@ -24,6 +24,12 @@ def _get_conn() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    # synchronous=NORMAL（2026-10-14 提速，用户拍板）：WAL 官方推荐档——应用
+    # 崩溃不丢数据，仅机器级断电可能丢最后几笔；发言内容在投影 journal 有
+    # 平行副本（hub 账本），实际丢失面可忽略。FULL 的每次 commit 强制 fsync
+    # 在本机 20~370ms 一刀（撞 WAL checkpoint 更久），人类收卷一拍 310~614ms、
+    # AI 合写同路受累；NORMAL 稳态 8ms 量级（生产库 56MB 实测）。
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
@@ -55,8 +61,10 @@ def init_database():
             user_prompt     TEXT DEFAULT '',
             user_id         TEXT DEFAULT '',
             soul_id         TEXT DEFAULT '',
+            actor           TEXT DEFAULT '',
             user_scope      TEXT DEFAULT '[]',
             soul_scope      TEXT DEFAULT '[]',
+            actor_scope     TEXT DEFAULT '[]',
             work_mode       TEXT DEFAULT 'chat'
         );
 
@@ -81,8 +89,10 @@ def init_database():
             tool_result     TEXT DEFAULT '',
             model_id        TEXT DEFAULT '',
             soul_id         TEXT DEFAULT '',
+            actor           TEXT DEFAULT '',
             user_scope      TEXT DEFAULT '[]',
-            soul_scope      TEXT DEFAULT '[]'
+            soul_scope      TEXT DEFAULT '[]',
+            actor_scope     TEXT DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS souls (
@@ -103,6 +113,18 @@ def init_database():
         );
     """)
 
+    # 旧库补列（2026-10-10 actor 列，双人类落库加固；2026-10-11 actor_scope 列，
+    # 双user 可见性第三通道——戏内可见性按角色判，scope 写了谁就存谁，@ 全名
+    # 照抄）：CREATE TABLE IF NOT EXISTS 对已存在的表不生效——老 Chronica.wor
+    # 不补列的话，新代码 INSERT INTO ... (actor, ...) 会当场 OperationalError
+    # （写库炸=演出中断）。幂等：PRAGMA table_info 查列、缺了才 ALTER，存量旧行
+    # 落缺省空串（=「极简剧本无 actor」同义）。只在初始化路径跑，每库至多一次 ALTER。
+    for _t in ('dialog', 'react_steps'):
+        _cols = {row[1] for row in conn.execute(f'PRAGMA table_info({_t})').fetchall()}
+        if 'actor' not in _cols:
+            conn.execute(f"ALTER TABLE {_t} ADD COLUMN actor TEXT DEFAULT ''")
+        if 'actor_scope' not in _cols:
+            conn.execute(f"ALTER TABLE {_t} ADD COLUMN actor_scope TEXT DEFAULT '[]'")
     conn.commit()
     conn.close()
     print(f"[db_utils] ✅ 数据库初始化完成: {get_db_path()}")
@@ -414,6 +436,41 @@ def create_user(user_id: str, password: str = "") -> None:
     conn.commit()
     conn.close()
     print(f"[db_utils] ✅ 新建 user: user_id={user_id}")
+
+
+def upsert_user(user_id: str, user_name: str = "") -> None:
+    """认领本机身份落账（2026-10-11 双user 刀H，用户拍板）：登录/改身份这一拍
+    在 users 表建/改条目——user_id 键，user_name=显示名（填了才写；同一
+    user_id 后来改了不同的显示名就直接改），password/profile 前端没让写保持空。
+    已存在且本次没填显示名 → 原样保留（空=这次没填，不是要清掉旧名）。
+    并发安全：users 表 user_id 无唯一约束，先查后插是 TOCTOU 竞态（上线首日
+    实锤——两台设备同时重连各跑一遍 upsert，SELECT 都缺行、双双 INSERT，表里
+    撞出两条同 id 行）。插入走单条 INSERT…SELECT WHERE NOT EXISTS（语句级
+    原子，SQLite 写锁串行化；后来者执行时已看得见先到者的行，跳过）。"""
+    uid = str(user_id or '').strip()
+    if not uid:
+        return
+    nm = str(user_name or '').strip()
+    conn = _get_conn()
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (user_id, user_name, password, profile) "
+            "SELECT ?, ?, '', '' WHERE NOT EXISTS "
+            "(SELECT 1 FROM users WHERE user_id = ?)",
+            (uid, nm, uid))
+        inserted = cur.rowcount > 0
+        if inserted:
+            conn.commit()
+            print(f"[db_utils] ✅ 认领落账新建 user: {uid}（user_name={nm!r}）")
+        elif nm:
+            # 已有条目 + 本次填了名：有变化才写（改名直接改；同名重复上报静默）
+            conn.execute("UPDATE users SET user_name = ? WHERE user_id = ? AND user_name != ?",
+                         (nm, uid, nm))
+            conn.commit()
+            print(f"[db_utils] ✅ user 显示名落账: {uid} → {nm!r}")
+        # 已有条目 + 本次没填名：原样保留（空=这次没填，不是要清掉旧名）
+    finally:
+        conn.close()
 
 
 # ━━ 暂时无用·未来会支持（2026-09-26 作者拍板，退出死代码观察期）━━━ 多用户落库原语：

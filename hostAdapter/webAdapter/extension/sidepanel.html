@@ -131,9 +131,9 @@
 
     main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
-    /* ── 灵魂面板 ── */
-    #seatPanel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 14px 14px; }
-    #seats { display: flex; flex-direction: column; gap: 8px; }
+    /* ── 席位面板（灵魂页 / 演员页共款，2026-10-10 演员页落成时合流） ── */
+    #seatPanel, #actorPanel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 14px 14px; }
+    #seats, #actorSeats { display: flex; flex-direction: column; gap: 8px; }
 
     .seat {
       background: var(--card);
@@ -318,8 +318,8 @@
     }
     .empty svg { width: 40px; height: 40px; margin-bottom: 8px; opacity: .45; }
 
-    /* ── 品牌头只在灵魂标签显示 ── */
-    header.only-seats[hidden] { display: none !important; }
+    /* ── 品牌头只在两个席位标签（灵魂/演员）显示，投影中心要满幅 ── */
+    header.only-seats[hidden], header.only-actors[hidden] { display: none !important; }
 
     /* ── 投影中心标签 ── */
     #debugPanel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; padding: 0 14px 14px; }   /* 与灵魂标签同款留白（2026-09-26 用户拍板：ui 统一） */
@@ -466,6 +466,7 @@
 </head>
 <body>
   <nav class="tabs">
+    <button id="tabActors" class="tab">演员</button>
     <button id="tabSeats" class="tab active">灵魂</button>
     <button id="tabProj" class="tab">投影中心</button>
     <button id="tabDebug" class="tab">调试</button>
@@ -482,7 +483,28 @@
     <div class="conn" id="status">连接中…</div>
   </header>
 
+  <!-- 演员页的品牌头：与灵魂页同款，只是页名不同（2026-10-10 演员页） -->
+  <header class="only-actors" hidden>
+    <div class="brand">
+      <div class="logo" id="brandLogoActors"></div>
+      <div>
+        <div class="brand-name">FEMO 演员</div>
+        <div class="brand-sub">FEMO Web</div>
+      </div>
+    </div>
+    <div class="conn" id="statusActors">连接中…</div>
+  </header>
+
   <main>
+    <!-- 标签零：演员（2026-10-10 用户拍板新开——UI 自灵魂页复制，卡片顺序不同：
+         人类席卡(有等待时，最顶上) → FEMO脚本卡 → 席位卡 → 快捷卡。人类席/FEMO脚本/
+         快捷三张卡与灵魂页共用同一份 DOM（main.mjs 切页时搬运归位，免复制第二份逻辑）；
+         本面板只养自己的席位容器。绑定演员的机制待定：眼下绑定/解绑钮只响亮说一句
+         还没接线。 -->
+    <section id="actorPanel" hidden>
+      <div id="actorSeats"></div>
+    </section>
+
     <!-- 标签一：灵魂（给每个会话绑定哪个灵魂） -->
     <section id="seatPanel">
 
@@ -507,14 +529,14 @@
 
       <div id="seats"></div>
 
-      <div class="card">
+      <div class="card" id="scriptCard">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           FEMO脚本
         </div>
         <div class="card-note">运行/继续认输入框里的剧本——改过文件直接运行就是改后版；建议放 user_data/projects/</div>
         <div class="script-row">
-          <input type="text" id="scriptPath" placeholder="脚本绝对路径（如 D:\…\user_data\projects\xx.femo）" />
+          <input type="text" id="scriptPath" placeholder="femo 脚本绝对路径，例如 user_data/projects/xx.femo" />
           <button id="browse">浏览</button>
           <button id="mount" class="primary">挂载</button>
         </div>
@@ -529,7 +551,7 @@
         <div class="mount-out"><span id="runState"></span><span id="mountOut"></span></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="quickCard">
         <div class="card-title">
           <svg viewBox="0 0 24 24" fill="none"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
           快捷

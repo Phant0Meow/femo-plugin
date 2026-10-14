@@ -272,6 +272,45 @@ export function unboundActorSouls(femoText, nominatedSouls) {
   });
 }
 
+/** 剧本演员表·全量版（2026-10-10 演员绑定账 accompanying 解析）：提取 actors 区
+ *  全部角色 [{actor, kind}]——actor 带 @ 全名（@ 是名字的一部分，语法文档铁律
+ *  「代码中任何地方不得去掉」），kind=声明类型 'ai'|'human'（blueprint 蓝图角色
+ *  尚未实现、不收）。与 scriptActorSouls 是两把尺：那把服务「绑定窗口出演」
+ *  （只收 ai、按 soul 对账），这把服务「演员绑定账」（ai/human 都记，账键=
+ *  @全名）。source:main 是导演亲自出演，也算一个角色（他的戏份也要有人接——
+ *  演员绑定按戏内角色对账，不分谁演）。纯函数：femoText → 名单，方便单测。 */
+export function scriptActors(femoText) {
+  const out = [];
+  let inActors = false;
+  for (const line of String(femoText ?? '').split(/\r?\n/)) {
+    if (/^\s*(meta|actors|vars|code|mainflow|module|action)\s*:/.test(line) || /^action\s/.test(line)) {
+      inActors = /^\s*actors\s*:/.test(line);
+      continue;
+    }
+    if (!inActors) continue;
+    const decl = line.match(/^\s*(ai|human)\s+@(\S+?)\s*=/);
+    if (!decl) continue;
+    out.push({ actor: `@${decl[2]}`, kind: decl[1] });
+  }
+  return out;
+}
+
+/** 演员绑定点名（web 宿主 /seats/attendance 用，2026-10-10）：已挂载剧本的演员
+ *  逐个 × 演员绑定账——
+ *   · 账里绑了剧本里没有的演员 = 多绑（绑错名字），每条一句报错（error）；
+ *   · 剧本要的演员账里没有 = 少绑，每条一句提醒（warning——不拦运行）；
+ *  返回 {errors, warnings} 两个字符串数组。纯函数：演员表 + 已绑演员全名数组
+ *  → 两桶，方便单测。 */
+export function actorBindingDeltas(actors, boundActorNames) {
+  const bound = new Set((boundActorNames ?? []).map(n => String(n)));
+  const declared = new Set((actors ?? []).map(a => a.actor));
+  const errors = (boundActorNames ?? []).map(String).filter(n => n && !declared.has(n))
+    .map(n => `绑定的演员 ${n} 不在剧本演员表里——检查名字（演员名带 @，照剧本里写的那样）`);
+  const warnings = (actors ?? []).map(a => a.actor).filter(n => !bound.has(n))
+    .map(n => `演员 ${n} 还没绑定——轮到它时按缺员处置`);
+  return { errors, warnings };
+}
+
 // ── 直连桥形态的完整执行体（zcode 用；dsh 的会话型执行体自备）────────
 
 /**

@@ -860,6 +860,12 @@ function parseMetaBlock(cls, rep = null) {
         meta.version = v;
         break;
       case 'owner':
+        // meta.owner 退役（2026-10-11 双user 刀D，与编译器 validate_retired_syntax
+        // 同口径）：user 是运行时登记的事实，剧本不写 user。
+        rep.fail(
+          `meta.owner 已退役：user 是运行时登记的事实（投影中心登录后认领/绑定），剧本里不再写 user`,
+          { line: (cl && cl.lineNum != null ? cl.lineNum + 1 : null), lineText: (cl && cl.raw) || `owner = ${v}`, where: 'meta:' }
+        );
         meta.owner = String(v).replace(/^\[|\]$/g, '');
         break;
       case 'database':
@@ -1053,6 +1059,14 @@ function parseActorsBlock(cls, rep = null) {
       } else if (part.startsWith('source:')) {
         const val = part.slice(7).trim();
         if (!val) rep.fail(`source 字段缺少值，例如 source:01A`, { line: cl.lineNum + 1, lineText: cl.raw || cl.text, where: 'actors:' });
+        // human 的 source 退役（2026-10-11 双user 刀D，与编译器 validate_retired_syntax
+        // 同口径——两份语法检查各自闭环纪律）：user 是运行时登记的事实，剧本不写。
+        if (type === 'human') {
+          rep.fail(
+            `human 的 source 已退役：user 是运行时登记的事实（投影中心登录后认领/绑定），剧本里不再写 user；「无管理员视角」直接用 Actor 视角，看全场切上帝视角`,
+            { line: cl.lineNum + 1, lineText: cl.raw || cl.text, where: `actor ${name}` }
+          );
+        }
         source = val;
       } else if (part.startsWith('thinking')) {
         // thinking: <档位>（off/minimal/low/medium/high/xhigh/max，编译期词汇校验）；

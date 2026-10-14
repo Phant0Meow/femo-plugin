@@ -56,3 +56,4 @@
 - 会话 id 只实证过 `/c/` 路径下的连字符 UUID；ChatGPT 的 GPTs/Canvas 等产品线页面若也能当演员，id 形态另取证。
 - 上游若把补全从 `/backend-api/f/conversation` 挪走：正式 inject.js 的 api 探针（`/backend-api/` 逐条上报）还开着，服务日志一眼见新接口。
 - 模型限额（如 image_gen/reason 用尽）由页面自管，与座席无涉；流被限额打断时收话为空、报错里见页面盘点。
+- **Canvas（写作面板）是输入框禁区（2026-10-14 j2736 实案定谳）**：Canvas 文档编辑器也是裸 contenteditable DIV，DOM 序在 composer 之前——裸 contenteditable / role=textbox 候选在面板开启时被它抢中，派工全文被整段灌进写作文档（页面即时上报 `/backend-api/conversation/message/writing-blocks`），发送钮候选全无、15s 重试循环反复重写画布。INPUT_CANDIDATES 已除名全部裸可编辑候选（一律作用域进 composer：id 锚 / form[class*=composer] / textarea）；画布开着且 composer 缺席时发送响亮失败（waitForInput 超时盘点会拍下画布编辑器真身），关掉写作面板即恢复投递，绝不碰写作文档。画布模式 composer 的精确锚（若存在）待下轮真页取证转正。

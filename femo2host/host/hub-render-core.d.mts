@@ -4,6 +4,8 @@
 
 export interface WaitingLike {
   actor?: string
+  /** 刀H：席位显示名形态（@人类1（显示名），hub 按绑定 user 的 user_name 组装） */
+  actor_display?: string
   scope?: unknown[]
   out_vars?: unknown[]
   views?: unknown[]

@@ -1,5 +1,5 @@
 /**
- * file-dialogs.mjs — 弹系统文件对话框选 .femo 文件（Windows PowerShell + WinForms）。
+ * file-dialogs.mjs — 弹系统文件对话框选 .femo 文件（Windows PowerShell + WinForms / macOS osascript 原生 NAV）。
  *
  * 2026-09-30 自 dshAdapter/host/routes/dialogs.ts 上移公共层：桌面端「选路径」
  * 的引擎归 femoGen 自有（web 宿主本地服务同吃，dsh 原文件改转发壳）——同一份
@@ -27,6 +27,19 @@
  *
  * 并发闸不在本件：弹窗要不要排队/拒绝是调用方的 UI 裁决（web 单飞 409、dsh
  * 放行叠窗各随其主），引擎只管一次忠实的弹框。
+ *
+ * 2026-10-10 mac 兼容实案（实锤：操作台「浏览」报 pick-script failed (exit -1)，
+ * exit -1 = spawn('powershell.exe') ENOENT——mac 没有 powershell，Windows 路不通）：
+ * 按平台分流，Windows 原逻辑原样保留；mac 走 osascript 原生对话框（choose file /
+ * choose file name，NAV 服务天然置顶）。弹框进程 detached 设新会话——服务死了
+ * 对话框也不陪葬（镜像 femo_daemon.py start_new_session 的代拉纪律）。弹框前
+ * tell me to activate 前台化（失败再试 System Events frontmost，双重 try，均败
+ * 也不挡弹框——mac 不需要 Windows 那套 SetWindowPos 轮询钉窗，NAV 对话框跟
+ * 键窗走）。结果回传走 PO 信箱帧：AS 把结果写进临时文件（'ok <base64路径>' /
+ * 'cancel' / 'err <base64错误>'，单行），node 读帧分派——「结果」与「进程退出」
+ * 解耦，取消/错误/成功三态铁定可靠（stdout/退出码都不可靠）；帧文件名带
+ * pid+时间戳唯一，读取即消费，无需清理步骤。约定与 Windows 同款：返回路径 /
+ * null=取消 / 抛错=故障；10 分钟无裁决杀框。
  */
 
 const DIALOG_TIMEOUT_MS = 600_000
@@ -34,6 +47,98 @@ const DIALOG_TIMEOUT_MS = 600_000
 /** 字符串进 ASCII-only PS 脚本的唯一通道：base64（UTF-8）后脚本内解出。 */
 function b64(s) {
   return Buffer.from(String(s), 'utf8').toString('base64')
+}
+
+/** 对外唯一入口：按平台分流（两分支约定对齐：路径/null/抛错，调用方零感知）。 */
+export async function pickFemoFileViaDialog(opts) {
+  if (process.platform === 'darwin') return pickFemoFileViaDialogMac(opts)
+  return pickFemoFileViaDialogWindows(opts)
+}
+
+/** mac 分支（2026-10-10 新增，见文件头 mac 实案段）：osascript 原生对话框 + PO 信箱帧回传。 */
+async function pickFemoFileViaDialogMac(opts) {
+  const { spawn } = await import('node:child_process')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const fs = await import('node:fs')
+  const po = path.join(os.tmpdir(), `femo-dialog-${process.pid}-${Date.now()}.po`)
+  let defaultName = opts.defaultName !== undefined ? String(opts.defaultName) : 'flow'
+  if (!/\.femo$/i.test(defaultName)) defaultName += '.femo'
+  const env = {
+    ...process.env,
+    FEMO_DIALOG_PO: po,
+    FEMO_DIALOG_TITLE: b64(opts.title),
+    FEMO_DIALOG_MODE: opts.mode === 'save' ? 'save' : 'open',
+    FEMO_DIALOG_DEFAULT_NAME: b64(defaultName),
+    FEMO_DIALOG_DIR: b64(opts.initialDirectory ?? ''),
+    FEMO_DIALOG_HAS_DIR: opts.initialDirectory ? '1' : '0',
+  }
+  // osascript 从 stdin 读脚本（'-'），零转义层；detached 设新会话：宿主服务
+  // 中途退场，对话框照活（与 femo_daemon.py 代拉的 start_new_session 同纪律）。
+  const child = spawn('/usr/bin/osascript', ['-'], { env, detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
+  child.stdin.end(macDialogAppleScript())
+  let errOut = ''
+  child.stderr.on('data', (c) => { errOut += c.toString('utf8') })
+  const timer = setTimeout(() => { try { child.kill() } catch { /* already gone */ } }, DIALOG_TIMEOUT_MS)
+  const code = await new Promise((resolve) => {
+    child.on('close', (c) => { clearTimeout(timer); resolve(c ?? 1) })
+    child.on('error', () => { clearTimeout(timer); resolve(-1) })
+  })
+  let picked = null, cancel = false, asErr = ''
+  try {
+    const raw = fs.readFileSync(po, 'utf8').trim()
+    if (raw.startsWith('ok ')) picked = Buffer.from(raw.slice(3).trim(), 'base64').toString('utf8')
+    else if (raw === 'cancel') cancel = true
+    else if (raw.startsWith('err ')) asErr = Buffer.from(raw.slice(4).trim(), 'base64').toString('utf8')
+  } catch { /* 无 PO 帧：进程级失败（含超时杀框） */ }
+  if (picked) return picked
+  if (cancel) return null
+  if (code !== 0 && /user canceled|用户已取消/i.test(errOut)) return null
+  const detail = [asErr, errOut.trim().slice(-400)].filter(Boolean).join(' | ')
+  throw new Error(`${opts.mode === 'open' ? 'pick-script' : 'pick-save-path'} failed (exit ${String(code)})${detail ? `: ${detail}` : ''}`)
+}
+
+/** mac 对话框脚本：标题/缺省名/起始目录经环境变量传 base64（AS 内 base64 -D 解出，
+ *  零转义层），结果写 PO 帧后 return；取消（-128）写 cancel 帧后重抛；其余错误写
+ *  err 帧后原样重抛（osascript 退出码非 0，detail 已落帧）。 */
+function macDialogAppleScript() {
+  return `set PO to (do shell script "printf %s $FEMO_DIALOG_PO")
+set T to (do shell script "printf %s $FEMO_DIALOG_TITLE | base64 -D")
+set M to (do shell script "printf %s $FEMO_DIALOG_MODE")
+try
+	tell me to activate
+end try
+try
+	set ospid to (do shell script "echo $PPID")
+	tell application "System Events" to set frontmost of (first process whose unix id is (ospid as integer)) to true
+end try
+try
+	set D to (do shell script "printf %s $FEMO_DIALOG_DEFAULT_NAME | base64 -D")
+	if (do shell script "printf %s $FEMO_DIALOG_HAS_DIR") is "1" then
+		set P to POSIX file (do shell script "printf %s $FEMO_DIALOG_DIR | base64 -D")
+		if M is "save" then
+			set f to choose file name with prompt T default name D default location P
+		else
+			set f to choose file with prompt T default location P
+		end if
+	else
+		if M is "save" then
+			set f to choose file name with prompt T default name D
+		else
+			set f to choose file with prompt T
+		end if
+	end if
+	do shell script "printf 'ok ' > " & quoted form of PO & " ; printf %s " & quoted form of (POSIX path of f) & " | base64 >> " & quoted form of PO
+	return "ok"
+on error e number n
+	if n is -128 then
+		do shell script "printf cancel > " & quoted form of PO
+	else
+		do shell script "printf 'err ' > " & quoted form of PO & " ; printf %s " & quoted form of (((e as text) & " (" & (n as text) & ")")) & " | base64 >> " & quoted form of PO
+	end if
+	error e number n
+end try
+`
 }
 
 /** Win32 助手：C# 全文走 base64 进脚本（ASCII-only 纪律 + 单行 PS 塞不下
@@ -74,7 +179,8 @@ function dialogPinCs() {
  * @param {string} [opts.initialDirectory]       对话框打开时所在的目录（web 侧指向 projects/）
  * @returns {Promise<string|null>} 所选绝对路径；null=用户取消；抛错=对话框故障（原话上浮给前端）
  */
-export async function pickFemoFileViaDialog(opts) {
+/** Windows 分支（原实现原样保留，仅改名私有；见文件头置顶双保险实测坑）。 */
+async function pickFemoFileViaDialogWindows(opts) {
   const { spawn } = await import('node:child_process')
   const dialogType = opts.mode === 'open' ? 'OpenFileDialog' : 'SaveFileDialog'
   const defaultNameLine = opts.defaultName !== undefined

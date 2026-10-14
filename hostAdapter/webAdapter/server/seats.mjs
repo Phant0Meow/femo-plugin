@@ -11,7 +11,9 @@
  * 【灵魂绑定不住这里（2026-09-25 用户定案：全系统只记一笔账）】soul ↔ 会话的
  * 映射正身住 hub cast 账（cast-preferences 偏好账，开演定格进 cast/<jobId>.json），
  * 席位路由经 runtime 的 resolveSeat 查 hub（dsh 收件口同款 readJobCast 姿势）。
- * 本文件早先自养的 soulOwner 映射账已删——第二本账必然漂移。
+ * 本文件早先自养的 soulOwner 映射账已删——第二本账必然漂移。演员绑定账
+ * （actor↔会话/人类，2026-10-10）同款正身住 hub（actor-preferences.json），
+ * 两本账都只把展示镜像喂进 publicSeat。
  *
  * 在线/offline 由扩展连接（connId）的存在性推导：连接断 = 该连接的全部席位
  * 离线（回来即复活）。pending 队列按席位挂：席位忙（上一轮还在回）时任务排队，
@@ -196,16 +198,18 @@ export function createSeatBoard({ log = () => {} } = {}) {
     return seat ? seat.pending.length : 0;
   }
 
-  /** 灵魂展示镜像取值：先按席位引用精确对，再按裸 id 兼容对（hub 旧绑定存的
+  /** 展示镜像取值：先按席位引用精确对，再按裸 id 兼容对（hub 旧绑定存的
    *  是无前缀的裸 id）。 */
-  function soulOf(seat, map) {
+  function mirrorOf(seat, map) {
     if (!map) return undefined;
     if (map[seat.sessionId]) return map[seat.sessionId];
     const i = seat.sessionId.indexOf(':');
     return i > 0 ? map[seat.sessionId.slice(i + 1)] : undefined;
   }
 
-  function publicSeat(seat, soulBySession) {
+  const soulOf = (seat, map) => mirrorOf(seat, map);   // 灵魂展示镜像（cast 选角账喂入）
+
+  function publicSeat(seat, soulBySession, actorBySession) {
     // 展示派生（账本不记）：来源显示名与短 id 从会话引用拆出（sites.mjs 接缝）；
     // 引用拆不开（旧扩展上报的裸 id）时按席位物理账的 site 格认站补标签——
     // 两样都没有的旧账，标签缺位、短 id 整串截断（一眼可辨=该重载扩展了）。
@@ -221,14 +225,15 @@ export function createSeatBoard({ log = () => {} } = {}) {
       present: seat.present, // 标签页开着（哪怕休眠）——派工/点名按需唤醒的判据
       busy: seat.busy,
       soul: soulOf(seat, soulBySession) || undefined, // 展示镜像：调用方从 hub 偏好账视图算好传入
+      actor: mirrorOf(seat, actorBySession) || undefined, // 演员展示镜像（演员绑定账喂入，@全名）
       isMain: mainSessionId === seat.sessionId,
       pending: seat.pending.length,
       lastSeenAt: seat.lastSeenAt,
     };
   }
 
-  function list(soulBySession) {
-    return [...seats.values()].map(s => publicSeat(s, soulBySession));
+  function list(soulBySession, actorBySession) {
+    return [...seats.values()].map(s => publicSeat(s, soulBySession, actorBySession));
   }
 
   return {

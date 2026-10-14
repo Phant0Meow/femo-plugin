@@ -7,7 +7,7 @@ actors:
   ai @主持人 = soul:the1stlittlesoul, tools: true
   ai @研究员A = soul:littlecat, tools: true
   ai @研究员B = soul:AI助手, tools: true
-  human @用户 = soul:human, source:0
+  human @用户 = soul:human
 
 vars:
   @speaker = ""

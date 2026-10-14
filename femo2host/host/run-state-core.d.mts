@@ -2,6 +2,8 @@ export type MirrorState = 'running' | 'suspended' | 'finished' | 'failed'
 export interface WaitingHumanLike {
   waitKey: string
   nodeName?: string
+  /** 2026-10-10 actor 随行格：引擎报的执行者显示名（可选，交卷透传用）。 */
+  actor?: string
   context?: string
   memory?: string
   showprompt?: string
@@ -46,6 +48,8 @@ export declare function noteNodeShowprompt(mirror: JobMirrorLike, nodeName: stri
 export interface WaitingHumanSnapshot {
   waitKey: string
   nodeName?: string
+  /** 2026-10-10 actor 随行格：老引擎事件无此键时 undefined。 */
+  actor?: string
   context: string
   memory: string
   showprompt?: string

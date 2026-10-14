@@ -1,8 +1,9 @@
 /**
  * composer.mjs — 人类席交卷侧（自单文件页拆出，2026-09-26；2026-10-02 席位
- * 清单化）。人类输入只有一口：时间轨里的席位内联输入席（render.mjs doingHtml
- * 画三态：召唤条/展开输入/已寄出），等待中的段整段停靠在时间轨最末（见
- * render 的 docks）。par 并发多条线各自等到人类时多席并存：每席一份草稿与
+ * 清单化）。人类输入只有一口：停靠席的席位输入卡（2026-10-12 换轴：等待=席位
+ * 不是段——输入卡由 render.mjs 按等待席位直画 seatCardHtml/doingSeatHtml，
+ * 不再依赖段行；人类段=交卷那一刻的普通新段）。par 并发多条线各自等到人类时
+ * 多席并存：每席一份草稿与
  * 提交锁（S.ihumanDrafts[wait_key]，本件是唯一写口）；交卷按席的 wait_key
  * 寄信，回执也按 wait_key 落回原席。等待帧与交卷回执的分派入口收在这里
  * （applyWaiting / applyInputResult），WS 分发器只转调。
@@ -10,6 +11,8 @@
 import { S } from './state.mjs';
 import { render, seatForSeg } from './render.mjs';
 import { fitTextarea, loadDraftStore, saveDraftStore, pruneDraftStore } from './util.mjs';
+import { myUserId, myDeviceId } from './identity.mjs';
+import { dbgLocal } from './debug-panel.mjs';
 import * as HRC from '/host/hub-render-core.mjs';
 
 const elTl = document.getElementById('tl');   // 主轨（节点更新/流式增量在这里重绘）
@@ -64,7 +67,9 @@ export function updateComposer() {
 function draftOf(target) {
   const host = target.closest ? target.closest('[data-seg]') : null;
   if (!host) return null;
-  const seat = seatForSeg(host.getAttribute('data-seg'));
+  const seg = host.getAttribute('data-seg');
+  let seat = seatForSeg(seg);
+  if (!seat) seat = S.waitingSeats.find(x => String(x.seg || '') === seg) || null;   // 席位直画的卡（无段行可对）
   return seat ? (S.ihumanDrafts[seat.wait_key] || null) : null;
 }
 
@@ -83,8 +88,10 @@ function sendFrame(seat, draft) {
   const c = HRC.composeHumanSubmission(draft.text, draft.vars);
   if (c.error) return false;
   // 结构化 variables 仍随信走——引擎直取路径不变；text 里是拼好 SET VARIABLE
-  // 行的完整发言（显示与文本解析双保险，拼装在公共层）。
-  S.ws.send(JSON.stringify({ ctrl: 'human-input', wait_key: seat.wait_key, text: c.text, variables: c.variables }));
+  // 行的完整发言（显示与文本解析双保险，拼装在公共层）。device_id 随行（刀F）：
+  // hub 按「设备的登记 user」对席位主对号，不是席位主人响亮拒收。
+  S.ws.send(JSON.stringify({ ctrl: 'human-input', wait_key: seat.wait_key, text: c.text, variables: c.variables, device_id: myDeviceId() }));
+  dbgLocal('寄出 → ' + seat.wait_key + '（第 ' + (draft._tries + 1) + ' 次，ws=' + S.ws.readyState + '）');   // 2026-10-14 诊断留痕
   return true;
 }
 
@@ -165,13 +172,48 @@ elRoot.addEventListener('click', (e) => {
   if (e.target.closest('[data-ihvar-toggle]')) {
     const d = draftOf(e.target);
     if (!d || d.busy) return;
+    // 坐实（2026-10-11）：点赋值钮=输入席要开着、焦点要留在框里。焦点在按下那
+    // 一下就先走了（见按落旗注），万一有哪条路把席误收，这里把它推翻——赋值
+    // 这个动作本身就该让输入面原样亮着、列表开出来。
+    d.expanded = true;
+    d._focus = true;
     d.varsOpen = !d.varsOpen;
     render();
     return;
   }
   if (e.target.closest('.var-confirm')) { ihumanVarsConfirm(draftOf(e.target)); return; }
   if (e.target.closest('.ihuman-send')) ihumanSend(draftOf(e.target));
+  if (e.target.closest('[data-claim]')) { ihumanClaim(e.target.closest('[data-claim]')); return; }
 });
+// ── 认领（2026-10-11 双user 刀E）：把未绑定的等待席认到自己名下 ──────────
+// 写演员绑定账（human 型，user_id=登录 user——「人类 Actor 默认就这个 User」）。
+// hub 侧受理后补定格 + 现席重标注重播（认领即刻有主，信上 user/席位点亮跟着
+// 对）；引擎侧台账 user_id 归属随下一场开演收养（运行时登记制裁决）。
+async function ihumanClaim(btn) {
+  const seg = btn.getAttribute('data-claim');
+  const seat = seatForSeg(seg);
+  const uid = myUserId();
+  if (!seat || !uid || !seat.actor) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch('/sessions/actor-preference', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: 'projection', sid: uid, actor: seat.actor,
+                             type: 'human', user_id: uid, device_id: myDeviceId() }),
+    });
+    const out = await r.json().catch(() => null);
+    if (!out || out.ok === false) {
+      dbgLocal('认领失败：' + ((out && out.error) || r.status));
+      btn.disabled = false;
+      return;
+    }
+    dbgLocal('已认领 ' + seat.actor + '（user=' + uid + '）');
+  } catch (err) {
+    dbgLocal('认领请求失败：' + err);
+    btn.disabled = false;
+  }
+}
 elRoot.addEventListener('input', (e) => {
   const ta = e.target.closest('.ihuman-text');
   if (ta) {
@@ -196,13 +238,27 @@ elRoot.addEventListener('input', (e) => {
   }
 });
 // 失焦收起（2026-10-02 用户拍板，Esc 收起退役）：焦点离开输入框就收回召唤行；
-// 草稿留在席不丢（收起面亮草稿首行），再点原地回到输入框继续。焦点还在同一段
-// 的工具间移动（寄出/变量赋值/赋值输入框）不算离开——relatedTarget 落在同一
-// .section 里就当没走。节点被程序拆除（重绘换壳）引发的 focusout 不算失焦：
-// 那不是人点走的，流式重绘不得收起输入席（2026-10-03 用户拍板）。
+// 草稿留在席不丢（收起面亮草稿首行），再点原地回到输入框继续。三种「不算离开」
+// 的情形：①这一按落在本席里（赋值钮/寄出钮/赋值输入框/席内任何处）——焦点是
+// 被这一按带走的，人还在席里干活（2026-10-11 修「点赋值钮整席折叠」）；②新焦点
+// 落在同一段里（键盘 Tab 之类走过场）；③节点被程序拆除（重绘换壳）引发的
+// focusout，那不是人点走的，流式重绘不得收起输入席（2026-10-03 用户拍板）。
+//
+// ①的由来（2026-10-11 真机取证）：焦点在现代浏览器里于 pointerdown 当拍就转移
+// ——比 mousedown 早；触屏更是没有 mousedown，失焦帧的 relatedTarget 还是空。
+// 于是「按赋值钮想开列表，结果整席折叠、按钮全没」在桌面与触屏同时复现（夹具
+// 实证：pointerdown 在钮上、紧接 focusout(TEXTAREA, relatedTarget=null)）。
+// relatedTarget 判不出这个情形（它是空的），改用按落旗：记下本席最近一次按落
+// 落在谁身上，失焦帧据此判断「这一下是不是按在本席里」。
+let lastPressEl = null;   // 本页最近一次 pointerdown 的目标（读一次即销账）
+elRoot.addEventListener('pointerdown', (e) => { lastPressEl = e.target; }, true);
 elRoot.addEventListener('focusout', (e) => {
+  const pressEl = lastPressEl;
+  lastPressEl = null;   // 按落旗只豁免紧随它的那一次失焦（下一次失焦重新起算）
   const ta = e.target.closest ? e.target.closest('.ihuman-text') : null;
   if (!ta || !ta.isConnected) return;
+  const sec = ta.closest('.section');
+  if (pressEl && pressEl.closest && pressEl.closest('.who-tools, .varpanel') && sec && sec.contains(pressEl)) return;
   const rt = e.relatedTarget;
   if (rt && rt.closest && rt.closest('.section')) return;
   const d = draftOf(ta);
@@ -212,7 +268,8 @@ elRoot.addEventListener('focusout', (e) => {
 });
 // 名字行工具钮（寄出/变量赋值）的 mousedown 不抢焦点：Safari 点按钮不聚焦、
 // relatedTarget 落空，会被上面的失焦收起抢先拆台（按钮还没点到就被重绘拆掉）。
-// 压掉 mousedown 默认行为=焦点留在输入框，click 照常到达。
+// 压掉 mousedown 默认行为=焦点留在输入框，click 照常到达。桌面层保险——真正的
+// 通用判据是按落旗（触屏与 pointer 系浏览器全靠它）。
 elRoot.addEventListener('mousedown', (e) => {
   if (e.target.closest && e.target.closest('.who-tools')) e.preventDefault();
 });
@@ -251,6 +308,7 @@ export function applyWaiting(list) {
 // human_done 收麦；拒绝=解锁就地报错可重试。
 export function applyInputResult(j) {
   const d = j && j.wait_key ? S.ihumanDrafts[String(j.wait_key)] : null;
+  dbgLocal('回执 ← ' + (j && j.wait_key) + ' ok=' + (j && j.ok) + (j && j.error ? (' ' + j.error) : '') + (d ? '' : '（无对应草稿席！）'));   // 2026-10-14 诊断留痕
   if (!d) return;
   d._ackAt = 0;   // 回执到了（受理/拒绝都算）：重发巡检对这席收工
   d._tries = 0;

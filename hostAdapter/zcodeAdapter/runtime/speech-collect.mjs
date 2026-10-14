@@ -482,6 +482,11 @@ export async function submitSpeech(femoRoot, marker, speech, steps, modelId) {
     envelope = core.executorSpeechArgs({
       jobId: Number(marker.job_id), waitKey: String(marker.ref), soul: String(marker.soul),
       ...(marker.node ? { node: String(marker.node) } : {}),
+      // actor 随行格（2026-10-10）：牌上全信随行（marker.letter），信封若有
+      // actor 格（本刀起桥产信都带）就透传——链路各点从此能带上角色名；
+      // 老牌无信无格时自然不带，零回归。
+      ...(String(marker?.letter?.actor ?? '').trim()
+        ? { actor: String(marker.letter.actor).trim() } : {}),
       output: speech,
       steps: own ? [...stepList, { step: stepList.length }] : stepList,
       // model_id 落账（2026-10-02 存储层）：本轮实际响应模型 provider/model，
@@ -512,6 +517,7 @@ export async function submitSpeech(femoRoot, marker, speech, steps, modelId) {
             job_id: Number(envelope.job_id), wait_key: String(envelope.wait_key),
             soul: String(envelope.soul), payload: String(envelope.payload),
             ...(envelope.node ? { node: String(envelope.node) } : {}),
+            ...(envelope.actor ? { actor: String(envelope.actor) } : {}),
             body: envelope.body,
           },
         }),

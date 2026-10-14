@@ -46,3 +46,54 @@ test('开演校验：缺提名的列出来（原措辞），齐了过；裸 ai �
     '角色@幽灵 在剧本里没有指定灵魂（soul），无法绑定窗口',
   ]);
 });
+
+// ── 演员绑定账 accompanying 解析（2026-10-10）────────────────────────────────
+// scriptActors=全量演员表（ai/human 都收、actor 带 @ 全名）；actorBindingDeltas
+// =多绑报错/少绑警告两桶（web 运行前点名消费；判据与 soul 那把尺不同）。
+
+import { scriptActors, actorBindingDeltas } from '../../../femo2host/host/tools-core.mjs';
+
+test('scriptActors：全量演员表带 @ 全名（ai/human 都收；source:main 也在内；blueprint 不收）', () => {
+  assert.deepEqual(scriptActors(SCRIPT), [
+    { actor: '@AI1', kind: 'ai' },
+    { actor: '@AI2', kind: 'ai' },
+    { actor: '@导演', kind: 'ai' },   // source:main 也算——他的戏份也要有人接
+    { actor: '@人类', kind: 'human' },
+    { actor: '@幽灵', kind: 'ai' },   // 裸执行者（无 soul）也是剧本角色，照样要绑
+  ]);
+  assert.deepEqual(scriptActors(undefined), []);
+  assert.deepEqual(scriptActors('meta:\n  name: x\n'), []);
+});
+
+test('scriptActors：中文角色名与 @ 全名照抄（@ 是名字的一部分）', () => {
+  const s = `actors:
+  ai @1号 = soul:ai1
+  human @玩家1 =
+  ai @小猫咪 = soul:littlecat
+mainflow:
+  - say @1号: "hi"
+`;
+  assert.deepEqual(scriptActors(s), [
+    { actor: '@1号', kind: 'ai' },
+    { actor: '@玩家1', kind: 'human' },
+    { actor: '@小猫咪', kind: 'ai' },
+  ]);
+});
+
+test('actorBindingDeltas：多绑=errors（拦），少绑=warnings（不拦），齐绑=两空', () => {
+  const actors = [{ actor: '@1号', kind: 'ai' }, { actor: '@玩家1', kind: 'human' }];
+  // 少绑：账里只有 @1号
+  assert.deepEqual(actorBindingDeltas(actors, ['@1号']), {
+    errors: [],
+    warnings: ['演员 @玩家1 还没绑定——轮到它时按缺员处置'],
+  });
+  // 多绑：账里多了剧本没有的 @幽灵
+  const d = actorBindingDeltas(actors, ['@1号', '@玩家1', '@幽灵']);
+  assert.deepEqual(d.errors, ['绑定的演员 @幽灵 不在剧本演员表里——检查名字（演员名带 @，照剧本里写的那样）']);
+  assert.deepEqual(d.warnings, []);
+  // 齐绑：两空
+  assert.deepEqual(actorBindingDeltas(actors, ['@1号', '@玩家1']), { errors: [], warnings: [] });
+  // 空表/空账不炸
+  assert.deepEqual(actorBindingDeltas([], []), { errors: [], warnings: [] });
+  assert.deepEqual(actorBindingDeltas(undefined, undefined), { errors: [], warnings: [] });
+});

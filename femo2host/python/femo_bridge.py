@@ -18,6 +18,11 @@ Commands（Job 模型协议，运行状态链路重构 §7.2——每个命令�
                  rejects before any Job file is created).
   job_resume     Resume a suspended Job (six gates adjudicated by JobManager;
                  resume_state comes from runs/<job_id>.json, not from host).
+                 base_dir optional: 剧本目录锚点（相对 file: 引用据此解析）。
+                 不传时从档案 script_path 派生（2026-10-11，锚点权威在档案
+                 不在调用方；job_restart 同款）——宿主传不传都必须能续跑；
+                 显式传的优先（dsh 从画布编辑域传）。纯文本场（档案无
+                 script_path）落 femo_root，相对引用照旧报错不假装能解。
   job_pause      Pause a Job (idempotent; suspended persist happens on the
                  Runtime on_state_change callback, not here).
   actor_failed   Host executor ultimately failed (B5) — engine adjudicates:
@@ -74,6 +79,35 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+
+class _StepTimer:
+    """命令分步计时仪表（2026-10-13 开演慢诊断）：job_start/job_restart/
+    job_resume/job_pause 每步耗时响亮落日志。来历：投影页「开始」的
+    rx→done 之间实测有 20~30s 停顿，而同一路径空闲时只要 ~0.5s，且发作
+    时长呈 ~5s 整数倍（形状指向台账库 SQLite 忙等 / 引擎收场排空）。加此
+    仪表后，慢步在日志里直接点名。总行恒打；≥200ms 的步逐行加打；纯只读
+    不改任何行为。"""
+
+    SLOW_MS = 200
+
+    def __init__(self, label, req_id):
+        self.label = label
+        self.req_id = req_id
+        self.t0 = time.perf_counter()
+        self.last = self.t0
+
+    def mark(self, name):
+        now = time.perf_counter()
+        ms = (now - self.last) * 1000
+        self.last = now
+        if ms >= self.SLOW_MS:
+            print(f"[cmd-step] {self.label} id={self.req_id} {name} "
+                  f"+{ms:.0f}ms（累计 {(now - self.t0) * 1000:.0f}ms）", flush=True)
+
+    def done(self):
+        print(f"[cmd-step] {self.label} id={self.req_id} 总计 "
+              f"{(time.perf_counter() - self.t0) * 1000:.0f}ms", flush=True)
+
 # ── resolve the Femo project root ────────────────────────────────────────
 def resolve_femo_root():
     root = os.environ.get("FEMO_ROOT", "")
@@ -129,6 +163,21 @@ def settle_jobs(jm, workers, job_ids, *, log_tag='停场', host_of=None, host_fi
         if pending:
             sys.stderr.write('femo_bridge: %s等待落盘超时，仍未挂起：%s\n' % (log_tag, pending))
     return stopped
+
+
+def _face_to_base_name(face: str) -> str:
+    """actor 随行格取值（2026-10-10）：从引擎事件的 actor_name 显示形态
+    拆出裸角色名（@ 原样保留、不去也不加）。显示形态两样：'@名（soul名）'
+    双名制（09-12 定
+    稿）、'@名'、裸名；灵魂名里也容得下括号，所以只在「以全角右括号结尾且
+    含全角左括号」时才从最后一个左括号截断，防误伤。空入参返空串；'main'/
+    'human' 这类非角色形态原样返回（调用方已按 to!=main 过滤）。"""
+    f = str(face or "").strip()
+    if not f:
+        return ""
+    if f.endswith("）") and "（" in f:
+        f = f[:f.rfind("（")].strip()
+    return f
 
 
 def dispatch_local_queries(cmd, req_id, args_obj, *, femo_api, femo_root,
@@ -366,6 +415,13 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             # （2026-09-25 hub 唯一化后寄信优先级再反转：等待态自带 host 优先、
             # 这里的注入降为兜底——见 projection_hub.human_input。）
             hub.set_mailbox_host(args.host)
+            # user 账读写口（2026-10-11 双user 刀H，用户拍板）：认领本机身份
+            # 这一拍在 Chronica users 表建/改条目，人类席与人类发言行的括号
+            # 显示名读 user_name——两件都经 femo_api 门面注入（hub 不 import
+            # 引擎内部，依赖倒置与上面驿站/门铃同款；remote 复用模式下
+            # HubClient 同款无操作，本地这套引擎件归养桥那半边）。
+            hub.set_user_writer(femo_api.upsert_user)
+            hub.set_user_name_of(femo_api.get_user_name)
             # 横幅走 stdout（信息非错误）：面板把 stderr 标红，启动横幅顶着
             # 红色像报错（2026-09-21 用户实锤）；此时 stdio 旁路已装好（自起
             # 模式），会以 stdout 名义进镜像环。on=自起、reuse=复用别家的 hub。
@@ -401,28 +457,49 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
         """启动运行花名册（FEMO脚本 actors 定义区）进 hub：/views 启动运行即有全部角色。
         随后照抄引擎「演员显示名双名制」（FEMO_runtime.py 拍板定稿逻辑）预登记
         显示名：有 soul → '@角色名（soul_name）'；无 soul 的人类席位 →
-        '@角色名（user_name）'（FEMO脚本 owner 的用户名，缺省回落宿主清单默认用户）。
-        ——菜单启动运行即全带括号，不用等各角色首次派工（2026-09-19 用户需求）。"""
+        '@角色名（user_name）'（user 登记账查名，见下）。
+        ——菜单启动运行即全带括号，不用等各角色首次派工（2026-09-19 用户需求）。
+
+        人类演员清单随花名册捎带（2026-10-11 双user 刀I，用户拍板「对于当前
+        剧本，如果里面有人类 actor，就显示这个按钮」）：投影中心「认领角色」钮
+        的下拉数据源——只列 human 型。解析权在引擎（script.actors 的 type 格，
+        桥只捎带，不另起第二份剧本解析，同 _hub_display 的裁决）；hub 存进
+        cast.json、views 载荷带给页面。"""
         if hub is None:
             return
+        runner = runners.get(job_id)
+        script = getattr(runner, 'script', None) if runner is not None else None
+        actors_def = getattr(script, 'actors', None)
+        if not isinstance(actors_def, dict):
+            actors_def = {}
+        # humans：@ 全名照抄（@ 纪律）、按剧本声明序；None=取不到剧本（理论死角）
+        # 就保持 hub 库里原值不动；给了空表=这剧本没有人类角色（显式清）。
+        humans = None
+        if actors_def:
+            humans = []
+            for ref, adef in actors_def.items():
+                try:
+                    if getattr(adef, 'type', None) is None or adef.type.value != 'human':
+                        continue
+                    nm = str(getattr(adef, 'name', '') or ref).strip()
+                    if nm and nm not in humans:
+                        humans.append(nm if nm.startswith('@') else f'@{nm}')
+                except Exception:
+                    continue
         try:
-            hub.set_cast(job_id, payload.get('actors'))
+            hub.set_cast(job_id, payload.get('actors'), humans=humans)
         except Exception as exc:
             sys.stderr.write(f"femo_bridge: hub cast failed: {exc}\n")
         try:
-            runner = runners.get(job_id)
-            script = getattr(runner, 'script', None) if runner is not None else None
-            actors_def = getattr(script, 'actors', None)
-            if not isinstance(actors_def, dict) or not actors_def:
+            if not actors_def:
                 return
-            owners = (getattr(script, 'meta', {}) or {}).get('owner', []) or []
-            user_name = ''
-            for uid in owners:
-                user_name = femo_api.get_user_name(str(uid))
-                if user_name:
-                    break
-            if not user_name:
-                user_name = femo_api.get_user_name(femo_api.default_user_id())
+            # 人类席位括号名从 user 登记账取（2026-10-11 双user 刀B）：owner
+            # 已退役——@actor 的 user 在演员定格账 human 型条目里（开演收养的
+            # 同一本账），没登记的人类席不硬凑名字（原样裸 @ 名）。
+            try:
+                _frozen = (hub.actor_job_view(job_id).get('cast') or {}) if hub is not None else {}
+            except Exception:
+                _frozen = {}
             for ref, adef in actors_def.items():
                 try:
                     nm = str(getattr(adef, 'name', '') or ref)
@@ -437,10 +514,14 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                             soul_display = 'main'   # source:main 裸天使伪 soul（引擎同款）
                         if soul_display:
                             hub.remember_display(job_id, f'{role}（{soul_display}）')
-                    elif user_name and src != 'main':
-                        # 人类席位（无 soul）→ user name；source:main 伪 soul
-                        # 由引擎 actor_name 显示 'main'，此处不得覆盖。
-                        hub.remember_display(job_id, f'{role}（{user_name}）')
+                    elif src != 'main':
+                        # 人类席位（无 soul）→ 登记账 user name；source:main 伪
+                        # soul 由引擎 actor_name 显示 'main'，此处不得覆盖。
+                        _e = _frozen.get(role)
+                        _uid = str(_e.get('user_id') or '') if isinstance(_e, dict) else ''
+                        _uname = femo_api.get_user_name(_uid) if _uid else ''
+                        if _uname:
+                            hub.remember_display(job_id, f'{role}（{_uname}）')
                 except Exception:
                     continue
         except Exception as exc:
@@ -650,8 +731,24 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 # 事件现场兜底（先投后发互斥）。
                 _hw_url = _deliver_url(_job_host(job_id))
                 if _hw_url and mail_courier:
-                    scope = d.get('scope') if isinstance(d.get('scope'), list) else []
-                    soul = str(scope[0]) if scope else 'human'
+                    # soul 格翻正（2026-10-11 双user 刀C，作者拍板「mailbox 都是
+                    # 找 actor 的」）：执行者 @ 名是正身——旧法装 scope 排序第一
+                    # 人（scope: all 就瞎指别人，2026-09-19 显示层同案）。老引擎
+                    # 报不出执行者才落 'human'。
+                    _hw_actor = _face_to_base_name(str(d.get('actor_name') or ''))
+                    soul = _hw_actor or 'human'
+                    # user 查账（刀C，作者拍板「Mailbox 自己查账，去找正确的
+                    # User 投递」）：引擎只报 actor——驿站这层查演员定格账把
+                    # user 填进信（投递终点=投影中心等待席按 user 点亮）。
+                    _hw_user = ''
+                    if hub is not None and _hw_actor:
+                        try:
+                            _e = ((hub.actor_job_view(job_id).get('cast') or {})
+                                  .get(_hw_actor) or {})
+                            if isinstance(_e, dict) and _e.get('type') == 'human':
+                                _hw_user = str(_e.get('user_id') or '')
+                        except Exception as exc:
+                            sys.stderr.write(f"femo_bridge: actor user lookup failed: {exc}\n")
                     letter = mailbox.post(
                         job_id=job_id, soul=soul, kind='context',
                         payload=str(d.get('prompt', '') or ''),
@@ -661,6 +758,8 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                         target_host=_job_host(job_id), target_sid=_director_sid(job_id),
                         node=d.get('node_name'),
                         ref=str(d.get('wait_key') or ''),
+                        actor=_hw_actor or None,
+                        user=_hw_user or None,
                         push_extra={'brief': dict(d)})
                     # 面单随信入库（2026-09-24）：deliver 缺省读信上 push_extra，
                     # 首投与重投同形（旧版裸信重投=宿主丢弃却记送达）。
@@ -710,6 +809,9 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                     who_require='system_require', target_host=_job_host(job_id),
                     target_sid=_director_sid(job_id) if to == 'main' else None,
                     node=d.get('node_name'), ref=retry['wait_key'] or None,
+                    # actor 随行格（2026-10-10）：重试牌 soul 格装的是显示
+                    # 形态（既有混用原样保留），裸角色名落 actor。
+                    actor=_face_to_base_name(to) if to != 'main' else None,
                     subkind='node_retry', push_extra={'retry': retry})
                 _url = _deliver_url(letter.get('target_host'))
                 if _url and mail_courier:
@@ -739,9 +841,24 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 foreign_pickup = False
                 if hub is not None and to != 'main':
                     try:
-                        _cast_seen = hub.cast_job(job_id).get('cast') or {}
-                        entry = _cast_seen.get(to) or {}
-                        sys.stderr.write(f"femo_bridge[trace]: cast probe job={job_id} to={to} seen={sorted(_cast_seen.keys())} entry_host={entry.get('host')}\n")
+                        _actor_base = _face_to_base_name(str(d.get('actor_name') or ''))
+                        # 【演员账优先（2026-10-10 用户拍板「mailbox 认演员」）】
+                        # 改寄查账双读：本场开演定格演员账（cast/actor-<job>.json，
+                        # 演出中冻结——改绑下次 job 才生效）按 @actor 查得到，信就
+                        # 寄绑定的格、贴绑定的会话号；查不到（没绑/旧 hub）回落
+                        # cast 老路。键恒 @ 全名（@ 纪律：不去也不加）。
+                        _actor_entry = ((hub.actor_job_view(job_id).get('cast') or {})
+                                        .get(_actor_base) or {}) if _actor_base else {}
+                        # human 型条目不吃改寄（2026-10-11 刀C 护栏）：human 条目
+                        # 的 sid 格装的是 user id 不是会话号，AI 料包永不按它路由
+                        # （改寄只服务 AI 席位）。
+                        if _actor_entry.get('sid') and _actor_entry.get('type') != 'human':
+                            entry = _actor_entry
+                        else:
+                            _cast_seen = hub.cast_job(job_id).get('cast') or {}
+                            entry = _cast_seen.get(to) or {}
+                        sys.stderr.write(f"femo_bridge[trace]: cast probe job={job_id} to={to} actor={_actor_base} "
+                                         f"entry_host={entry.get('host')} actor_bound={bool(_actor_entry.get('sid'))}\n")
                         bound_host = str(entry.get('host') or '')
                         # 【刀2 双词】角色信的会话号=选角账座位的 sid（信寄到哪格，
                         # 就贴哪格的会话号——自取户按号对领）
@@ -769,6 +886,12 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                                       target_sid=target_sid,
                                       node=d.get('node_name'),
                                       ref=str(d.get('wait_key') or ''),
+                                      # actor 随行格（2026-10-10）：soul 格
+                                      # 已是正身（不动），actor 随行裸角色
+                                      # 名（与面单 brief 同源）。
+                                      actor=_face_to_base_name(
+                                          str(d.get('actor_name') or ''))
+                                                   if to != 'main' else None,
                                       # 面单随信入库（2026-09-24）：首投与重投
                                       # 同形，宿主不再收裸信。
                                       push_extra=(
@@ -914,7 +1037,11 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
         # 到顶才记死信。非 OSError（真 bug）维持一步死信响亮留痕。
         _HANDIN_RETRY_MAX = 8
         while True:
-            _time.sleep(0.5)
+            # 0.5s 兜底拍保留（跨进程老桥/时钟兜底）；同进程寄信（mailbox.post
+            # 的 poke，2026-10-14）会立刻 set 事件——人类交卷信毫秒级出站，
+            # 不再平均白等 0.25s。捞完清账（下一封信再醒）。
+            mailbox._WAKE.wait(0.5)
+            mailbox._WAKE.clear()
             try:
                 # 【2026-09-23 修邮差】每 ~5s 重投一次没送到的 urgent 收件信
                 # （mailbox.pending_urgent 年龄门槛 5s 防产信投递毫秒窗口的双投
@@ -1085,6 +1212,66 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
         threading.Thread(target=_mailbox_poll_forever, daemon=True,
                          name='mailbox-outgoing').start()
 
+    def _user_registry_for(job_id, script):
+        """开演收养 user 登记账（2026-10-11 双user 刀B，{@actor 全名: user_id}）：
+        先定格（hub.actor_job_snapshot 自带只补空位，flow_start 的重入是 no-op），
+        再从演员定格账把 human 型条目的 user_id 誊成登记表传给引擎——user 是
+        运行时事实，剧本不写（human source / meta.owner 已退役），类比 AI 席的
+        actor↔session 绑定（把 User 当 Session 用）。hub 缺席=空账（干跑替身/
+        裸跑）。缺员警告在 _warn_unbound_humans。"""
+        if hub is None:
+            return {}
+        try:
+            hub.actor_job_snapshot(job_id)
+        except Exception as exc:
+            sys.stderr.write(f"femo_bridge: actor snapshot failed: {exc}\n")
+        registry = {}
+        try:
+            frozen = (hub.actor_job_view(job_id).get('cast') or {})
+        except Exception as exc:
+            sys.stderr.write(f"femo_bridge: actor view failed: {exc}\n")
+            frozen = {}
+        for actor, entry in frozen.items():
+            if isinstance(entry, dict) and entry.get('type') == 'human' \
+                    and str(entry.get('user_id') or '').strip():
+                registry[str(actor)] = str(entry['user_id'])
+        return registry
+
+    def _warn_unbound_humans(job_id, script, registry):
+        """开演缺员警告（2026-10-11 双user 刀B）：剧本里没登记 user 的人类
+        actor 点名上浮——web 绑定对账既有拍板「少绑=warning 不拦运行」，但
+        未绑席位的等待信没人能接（投影中心无 user 可点亮），戏实际走不动。
+        响亮 stderr + 滞留件给 main（随终局急件一起到），教怎么绑。"""
+        actors_def = getattr(script, 'actors', None) if script is not None else None
+        if not isinstance(actors_def, dict):
+            return
+        missing = []
+        for name, adef in actors_def.items():
+            try:
+                if getattr(adef, 'type', None) is None or adef.type.value != 'human':
+                    continue
+                nm = str(name).strip()
+                if nm and nm not in registry:
+                    missing.append(nm if nm.startswith('@') else f'@{nm}')
+            except Exception:
+                continue
+        if not missing:
+            return
+        msg = (f"人类演员未绑定 user：{', '.join(missing)}。"
+               f"他们没有 user 就没人能接他们的输入席（类比 AI 没绑 session）——"
+               f"请在投影中心登录后认领角色（绑定随下一场开演定格）。")
+        sys.stderr.write(f"femo_bridge[warn]: job={job_id} {msg}\n")
+        try:
+            mailbox.post(job_id=job_id, soul='main', kind='notice',
+                         payload=msg, action='receive', delivery='held',
+                         who_move=_who_move(_job_host(job_id)),
+                         who_require='system_require',
+                         target_host=_job_host(job_id),
+                         target_sid=_director_sid(job_id),
+                         subkind='warning')
+        except Exception as exc:
+            sys.stderr.write(f"femo_bridge: unbound-human warning post failed: {exc}\n")
+
     def spawn_job_worker(job_id, script, base_dir, user_api_key, user_api_provider,
                          user_api_url, user_api_model, host_ai_backend=False,
                          resume_state=None):
@@ -1103,6 +1290,10 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
         def worker():
             runner = None
             try:
+                # user 登记账收养（2026-10-11 双user 刀B）：开演/续跑同路——
+                # 定格账随档案持久，续跑重读=收养不换人。
+                _user_registry = _user_registry_for(job_id, script)
+                _warn_unbound_humans(job_id, script, _user_registry)
                 if resume_state:
                     # resume：裁决已过、构造即将开始——先确认 running（见上注）。
                     jm.mark_running(job_id)
@@ -1130,6 +1321,7 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                     # 增量」上下文模式由门面装配（_host_ai_backend/
                     # _context_mode 私有面已收口进 create_runner）。
                     host_ai_backend=host_ai_backend,
+                    user_registry=_user_registry,
                 )
                 if resume_state:
                     print(f"[bridge] resume state keys: {sorted(resume_state.keys())}")
@@ -1209,6 +1401,7 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                                   femo_root=femo_root, jm=jm,
                                   send_response=send_response):
             return
+        _step = None   # 分步计时仪表：job_restart 归一成 job_start 时沿用同一只
         if cmd == "job_restart":
             # 从档案/挂载路径重开（2026-10-04 投影页「开始」钮——投影中心超然
             # 于各 Host，从 mounts.json 里选哪家挂的剧本都能开跑）。两种入参：
@@ -1223,18 +1416,21 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             # job_start 参数落回正身——编译/建档/派工只此一份，不造第二套。
             job_id = args_obj.get("job_id")
             sp_arg = str(args_obj.get('script_path') or '')
+            _step = _StepTimer("job_restart", req_id)
             if not isinstance(job_id, int) and not sp_arg:
                 rows = jm.list_jobs()
                 if not rows:
                     send_response(req_id, False, error="job_restart: 没有任何历史场（runs/ 为空），无从重开")
                     return
                 job_id = max(int(r.get('job_id') or 0) for r in rows)
+                _step.mark("list_jobs 找最新场（全扫 runs/）")
             if isinstance(job_id, int):
                 rec = jm.get_job_state(job_id)
                 if not isinstance(rec, dict) or rec.get('error') or not str(rec.get('script_path') or ''):
                     send_response(req_id, False, error="job_restart: 档案不存在或缺 script_path（job %s）" % job_id)
                     return
                 sp = str(rec['script_path'])
+                _step.mark("get_job_state 读档案")
             else:
                 sp = os.path.abspath(sp_arg)
                 if not os.path.isfile(sp):
@@ -1249,6 +1445,7 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             if not femo_text.strip():
                 send_response(req_id, False, error="job_restart: 盘上剧本是空的：%s" % sp)
                 return
+            _step.mark("读盘上剧本")
             args_obj = dict(args_obj)
             args_obj['femo'] = femo_text
             args_obj['script_path'] = sp
@@ -1269,18 +1466,24 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 except Exception:
                     inherit = {}   # 沿袭是优化不是依赖：查不到就空着起步
                 args_obj['host_refs'] = inherit
+                _step.mark("沿袭班底（list_jobs 全扫+读前任档案）")
             if not str(args_obj.get('host_ref') or ''):
                 args_obj['host_ref'] = str(rec.get('host_ref') or '') if isinstance(job_id, int) else ''
             args_obj.setdefault('host_ai_backend', True)
+            _step.label = "job_restart→job_start"
             cmd = "job_start"
         if cmd == "job_start":
             femo_text = args_obj.get("femo", "")
             if not femo_text.strip():
                 send_response(req_id, False, error="femo is empty")
                 return
+            if _step is None:
+                _step = _StepTimer("job_start", req_id)
             ensure_default_data()
+            _step.mark("ensure_default_data（建库/种子）")
             # 同步编译先行：编译失败的脚本连 Job 文件都不产生（脏 Job 号零残留）
             res = run_compile(femo_text, args_obj.get("base_dir"), args_obj.get("models"))
+            _step.mark("编译 run_compile")
             rec = jm.create_job(
                 femo_api.fingerprint_script(femo_text),
                 # host_ref 旧协议名 owner_tag 兼容（旧宿主不断）；host_refs
@@ -1293,9 +1496,11 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 script_path=str(args_obj.get("script_path", "") or ""),
                 script_text=femo_text,
             )
+            _step.mark("create_job 建档")
             # 编译警告产信（滞留件）：随本 Job 终局急件打包送达主模型。
             _post_compile_warnings(rec.job_id, res.warnings)
             _hub_owner(rec.job_id)   # 幕布：本次主会话（FEMO外行的过滤判据，启动运行即登记）
+            _step.mark("警告产信+hub 主会话登记（跟随重对家）")
             spawn_job_worker(
                 rec.job_id, res.script,
                 # base_dir：有FEMO脚本地址=FEMO脚本目录；未保存=空串（引擎对相对路径报错）。
@@ -1307,6 +1512,8 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 bool(args_obj.get("host_ai_backend", args_obj.get("dsh_ai_backend", False))),
                 resume_state=None,
             )
+            _step.mark("spawn worker")
+            _step.done()
             send_response(req_id, True, {"job_id": rec.job_id, "state": rec.state,
                                          "warnings": res.warnings})
         elif cmd == "job_resume":
@@ -1318,25 +1525,45 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             if not isinstance(job_id, int):
                 send_response(req_id, False, error="job_id is required")
                 return
+            _step = _StepTimer("job_resume", req_id)
             # 摸到才对账（2026-09-07）：续跑动手前先把目标档案状态裁决诚实
             # ——僵死 running（上一代 bridge 暴毙残留）在此落成 crash，六关
             # 第②关才能放行。_bound 主人检查在 helper 内：自己正跑着的 Job
             # 不会被对账动，会在第②关以 already_running 原话拒绝。
             jm.reconcile_stale(job_id)
+            _step.mark("reconcile_stale 摸到对账")
             ensure_default_data()
+            _step.mark("ensure_default_data（建库/种子）")
+            # 锚点（2026-10-11 续跑锚点刀，j2731 实案）：调用方没传 base_dir
+            # 时从档案 script_path 取剧本所在目录。续跑用的是冻结文本（六关④
+            # 比对的也是它），地址不该指望调用方——锚点从未进过成文宿主契约
+            # （接入清单不要求传），绝对路径时代此缺口被掩护，示例剧本相对
+            # 路径化（16289d1）后每次续跑必在 Runner 构造期炸「文件不存在」。
+            # job_restart 同款先例（读档案 script_path 取 dirname）；调用方
+            # 显式传的优先（dsh 从画布编辑域传）；纯文本场（档案无
+            # script_path）维持 femo_root 兜底，相对引用照旧报错不假装能解。
+            base_dir = args_obj.get("base_dir")
+            if base_dir is None:
+                _rec0 = jm.get_job_state(job_id) or {}
+                _sp = str(_rec0.get('script_path') or '')
+                if _sp:
+                    base_dir = os.path.dirname(_sp) or None
             # 同步编译先行（同 job_start）
-            res = run_compile(femo_text, args_obj.get("base_dir"), args_obj.get("models"))
+            res = run_compile(femo_text, base_dir, args_obj.get("models"))
+            _step.mark("编译 run_compile（含锚点 get_job_state）")
             # 六关裁决（JobManager.resume_job，JobError 带原话上浮宿主——B2/C2）
             rec = jm.resume_job(job_id, femo_api.fingerprint_script(femo_text),
                                 host_ref=str(args_obj.get("host_ref", args_obj.get("owner_tag", "")) or ""),
                                 new_text=femo_text,
                                 host_refs=_norm_host_refs(args_obj))
+            _step.mark("resume_job 六关裁决")
             # resume_state 由引擎档案提供（build_resume_state），宿主不再传——
             # 断点权威在 runs/<job_id>.json，指纹/场次/断点六关已裁决。
             resume_state = jm.build_resume_state(rec)
             # 编译警告产信（滞留件，同 job_start——续跑改了FEMO脚本同样该知情）。
             _post_compile_warnings(job_id, res.warnings)
             _hub_owner(job_id)   # 幕布：续跑同样登记本次主会话（host_ref 已更新为本次发起方）
+            _step.mark("build_resume_state+警告产信+hub 登记")
             # 【刀2 续跑收养】导演格已随本次登记换成新会话号——在柜待领信重贴号。
             # 收养的唯一合法凭证=续跑登记（清单 §四从严裁决）：平时号不符=不领
             # 不记、信留柜，只有续跑这一刻把旧号整体过户给新窗口。
@@ -1352,9 +1579,10 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                                          f"{_n} letter(s) → {_new_sid}\n")
                 except Exception as _exc:
                     sys.stderr.write(f"femo_bridge: readdress failed: {_exc}\n")
+            _step.mark("信箱过户 readdress")
             spawn_job_worker(
                 job_id, res.script,
-                args_obj.get("base_dir") if args_obj.get("base_dir") is not None else femo_root,
+                base_dir if base_dir is not None else femo_root,
                 args_obj.get("user_api_key"),
                 args_obj.get("user_api_provider"),
                 args_obj.get("user_api_url"),
@@ -1362,6 +1590,8 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 bool(args_obj.get("host_ai_backend", args_obj.get("dsh_ai_backend", False))),
                 resume_state=resume_state,
             )
+            _step.mark("spawn worker")
+            _step.done()
             send_response(req_id, True, {"resumed": True, "job_id": job_id,
                                          "femo_session_id": rec.femo_session_id,
                                          "warnings": res.warnings})
@@ -1381,7 +1611,9 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             if not isinstance(job_id, int):
                 send_response(req_id, False, error="job_id is required")
                 return
+            _step = _StepTimer("job_pause", req_id)
             out = jm.pause_job(job_id)
+            _step.mark("pause_job 引擎收场（取消协程+wait_empty）")
             # 幂等：suspended/finished/failed 照样 {paused:true, state:<现态>}，
             # 不假成功也不报错（B5 死于结构）
             # 【强停兜底（2026-09-07 214 事故）】stop() 的取消令牌已按
@@ -1397,10 +1629,12 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 t = workers.get(job_id)
                 if t is not None:
                     t.join(timeout=10)
+                    _step.mark("worker join（上限10s）")
                     if t.is_alive():
                         st = jm.get_job_state(job_id)
                         if st.get("state") == "running":
                             jm.suspend(job_id, "user_pause")
+                        _step.done()
                         send_response(req_id, True, {**out, "state": "suspended", "forced": True})
                         threading.Timer(0.2, os._exit, args=(1,)).start()
                         return
@@ -1412,6 +1646,7 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                     # 运行中的 Job，非幂等无操作），前端据此当场确认不再等。
                     out = {**out, "state": jm.get_job_state(job_id).get("state", out.get("state")),
                            "confirmed": True}
+            _step.done()
             send_response(req_id, True, out)
         elif cmd == "post_speech":
             # 代寄（2026-09-16 节点发言第二阶段统一）：宿主执行体（main/角色/
@@ -1463,7 +1698,10 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 delivery='urgent', who_move='customer_hook',
                 who_require='system_require', target_host=target_host,
                 node=str(args_obj.get("node", "") or "") or None,
-                ref=wait_key, body=body)
+                ref=wait_key, body=body,
+                # actor 随行格（2026-10-10）：交卷方可选自报剧本角色名；不带
+                # （老宿主）照旧落 None。只随信入账，不参与路由。
+                actor=(str(args_obj.get("actor") or '').strip() or None))
             # 幕布投影已收口到出站轮询路径（2026-09-20）：信被引擎真吃了才上墙
             # （受理≠入账），此处不再预投影——见 _mailbox_poll_forever。
             send_response(req_id, True, {"posted": True, "letter_id": letter['id']})
@@ -1589,10 +1827,10 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
                 return
             try:
                 from femoBridges.ContextExample import build_session_context, MODE_INCREMENTAL
-                owners = runner.script.meta.get("owner", []) or []
-                actor_info = {"soul": "main"}
-                if owners:
-                    actor_info["user"] = str(owners[0])
+                # main 的提问者身份（2026-10-11 双user 刀B）：soul='main'+@正身，
+                # 可见性走 actor/soul 通道——owner 兜底已退役（user 是运行时
+                # 登记事实，main 不再冒充 owner 的 user 身份看别人的行）。
+                actor_info = runner.main_actor_info()
                 text = build_session_context(
                     getattr(runner, "_current_session_id", 0),
                     actor_info, MODE_INCREMENTAL,

@@ -10,7 +10,7 @@
 
 import { $ } from '../../shared/dom.mjs';
 import { runResultBrief, jobIdFromRunResult } from '../../shared/run-core.mjs';
-import { offlineRollCall, attendanceRefusal } from '../../shared/seats-core.mjs';
+import { offlineRollCall, attendanceRefusal, actorWarningNotice } from '../../shared/seats-core.mjs';
 import { getState, api, requestRefresh } from './conn.mjs';
 
 const runOut = $('#mountOut');
@@ -35,17 +35,25 @@ async function tool(name, body) {
 
 /** 运行前点名：催扩展当场探一轮标签页，按 shared 判据（offlineRollCall）逐魂
  *  对角色账出缺席行——全在线放行；行行自带凑齐指导。续跑带 job_id：按该场
- *  冻结选角账对（与派工 resolveSeat 同款优先级）。返回行数组；点名通道失败
- *  返回 null（不拦运行——服务不通 femo_run 自己会报错，点名不做第二道报错）。 */
+ *  冻结选角账对（与派工 resolveSeat 同款优先级）。2026-10-10 起带演员绑定账
+ *  对账（第三参）：多绑=报错行（拦），少绑=warning 单独带回不拦。返回
+ *  {absent, warnings}；点名通道失败返回 null（不拦运行——服务不通 femo_run
+ *  自己会报错，点名不做第二道报错）。 */
 async function rollCall(state, jobId) {
   try {
     const r = await api(state, '/seats/attendance', { body: jobId ? { job_id: Number(jobId) } : {}, timeoutMs: 35_000 });   // 含请台后等上线窗（≤12s）
-    return offlineRollCall(r?.seats, r?.needed);
+    return {
+      absent: offlineRollCall(r?.seats, r?.needed, r?.actorCheck),
+      warnings: actorWarningNotice(r?.actorCheck?.warnings),
+    };
   } catch { return null; }
 }
 
-function showRun(r) {
-  runOut.textContent = runResultBrief(r);
+function showRun(r, warnings = '') {
+  // warnings=演员少绑提醒（2026-10-10，不拦运行）：拼在结果前面一起上墙——
+  // 放行了就得让作者看见（文案自带「不拦运行」字样）。
+  const brief = runResultBrief(r);
+  runOut.textContent = warnings ? `${warnings}\n${brief}` : brief;
   runOut.className = `mount-out ${r?.error ? 'err' : 'ok'}`;
   const jid = jobIdFromRunResult(r);
   if (jid) scriptJobId = jid;
@@ -104,9 +112,9 @@ $('#runBtn').addEventListener('click', async () => {
     if (!state?.ok) { throw new Error('本地服务不通，先启动服务'); }
     if (!(await mountIfPath())) return;
     // 开跑前真点名一遍：卡片上的「在线」是 10 秒一轮的旧账，这里催当场新探。
-    const absent = await rollCall(state);
-    if (absent?.length) { showAbsence(absent, '运行'); return; }
-    showRun(await tool('femo_run', { action: 'fresh_start' }));
+    const rc = await rollCall(state);
+    if (rc?.absent?.length) { showAbsence(rc.absent, '运行'); return; }
+    showRun(await tool('femo_run', { action: 'fresh_start' }), rc?.warnings ?? '');
   }
   catch (e) { runOut.textContent = String(e); runOut.className = 'mount-out err'; }
 });
@@ -134,8 +142,11 @@ $('#resumeBtn').addEventListener('click', async () => {
   if (!(await mountIfPath())) return;
   const state = await getState();
   if (state?.ok) {
-    const absent = await rollCall(state, scriptJobId);
-    if (absent?.length) { showAbsence(absent, '继续'); return; }
+    const rc = await rollCall(state, scriptJobId);
+    if (rc?.absent?.length) { showAbsence(rc.absent, '继续'); return; }
+    try { showRun(await tool('femo_run', { action: 'resume', job_id: Number(scriptJobId) }), rc?.warnings ?? ''); }
+    catch (e) { runOut.textContent = String(e); runOut.className = 'mount-out err'; }
+    return;
   }
   try { showRun(await tool('femo_run', { action: 'resume', job_id: Number(scriptJobId) })); }
   catch (e) { runOut.textContent = String(e); runOut.className = 'mount-out err'; }

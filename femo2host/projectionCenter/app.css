@@ -120,6 +120,10 @@ h1 .amp { color: var(--gold); }   /* 2026-10-08 标题改「FEMO投影中心」�
 }
 .dd-item:hover { background: var(--gold-faint); }
 .dd-item.on { color: var(--gold-bright); background: var(--gold-faint); }
+/* 认领角色下拉的置灰条目（2026-10-11 刀I）：「（已被别人绑定）」的角色不可点
+   ——保留可见（用户拍板要显示这个状态），但压暗、悬停不亮、光标不改。 */
+.dd-item:disabled { opacity: .45; cursor: default; }
+.dd-item:disabled:hover { background: transparent; }
 /* 场次下拉的宿主签（2026-09-22）：联机共演的多台宿主画成右缘一排小铭牌，
    主文案纯文本走通用 esc 渲染，签是受控 HTML（名字 esc 过）。触发键同一套：
    dd-btn 本就 space-between，.dd-side 靠 margin-left:auto 贴住右缘箭头。 */
@@ -761,6 +765,13 @@ h1 .amp { color: var(--gold); }   /* 2026-10-08 标题改「FEMO投影中心」�
   box-shadow: var(--topbtn-press);
 }
 .topbtn .tb-ico { display: inline-flex; opacity: .8; }
+/* 认领角色钮（2026-10-11 双user 刀I）：与其余顶栏钮同皮同尺寸（.topbtn.iconbtn），
+   只在当前剧本有人类 actor 时现身（HTML hidden 起步，main.refreshActorBtn 按类
+   全场刷、顶/底镜像两实例同吃）；本机已认领时点亮（.topbtn.on 既有语义）。
+   ⚠️ [hidden] 必须显式压回 display:none——.topbtn 的 display:inline-flex 是
+   author 规则，会盖过 UA 的 [hidden] 缺省隐藏（登录门 .login-gate 同款老病，
+   2026-10-11 刀E 验收实锤）。 */
+.topbtn[hidden] { display: none; }
 /* 计数徽章退役（2026-10-08 用户拍板）：print log 钮上的数字小牌整件摘除，
    顶栏与页尾镜像两处钮都只留图标；theme.css 的 --topbtn-badge-shadow
    令牌随徽章清退。 */
@@ -846,3 +857,53 @@ h1 .amp { color: var(--gold); }   /* 2026-10-08 标题改「FEMO投影中心」�
   padding: 14px 0 30px; position: relative;
 }
 .tailbar .dbg-panel { top: auto; bottom: calc(100% + 6px); }
+
+/* ── 登录门 + 席位认领（2026-10-11 双user 刀E）────────────────────────
+   多 user 共用一页，身份各设备自持：没登录先拦整页（login-gate 遮罩）；
+   等待席认 user——别人的席只看不写、没主的席出认领钮（认领=把自己登录的
+   user 写进演员账，人类 Actor 默认就登录 User）。 */
+.login-gate {
+  position: fixed; inset: 0; z-index: 60;
+  display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(3px);
+}
+/* hidden 属性必须真能压住 display:flex（author 规则盖过 UA 的 [hidden] 缺省）：
+   页面脚本没跑起来时（模块 404 等），门得保持隐形而不是拿死卡假扮登录页。 */
+.login-gate[hidden] { display: none; }
+.login-card {
+  width: min(420px, 88vw); padding: 26px 28px 24px;
+  background: var(--paper, var(--bg)); border: 1px solid var(--line);
+  border-radius: 10px; box-shadow: 0 12px 40px rgb(0 0 0 / .25);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.login-title { font-size: 17px; font-weight: 600; color: var(--ink); }
+.login-hint { font-size: 12px; color: var(--ink-2); line-height: 1.6; }
+.login-card input {
+  font-family: var(--mono); font-size: 13px; color: var(--ink);
+  background: transparent; border: 1px solid var(--line); border-radius: 6px;
+  padding: 9px 11px; outline: none;
+}
+.login-card input:focus { border-color: var(--gold-dim); }
+.login-card button {
+  margin-top: 4px; padding: 9px 0; cursor: pointer;
+  font-family: var(--sans); font-size: 13px; color: var(--ink);
+  background: transparent; border: 1px solid var(--gold-dim); border-radius: 6px;
+}
+.login-card button:hover { color: var(--gold); border-color: var(--gold); }
+/* 身份设置框（2026-10-11 刀F 配套）：取消/保存并排一格 */
+.login-card .dlg-row { display: flex; gap: 8px; margin-top: 4px; }
+.login-card .dlg-row button { flex: 1; margin-top: 0; }
+.ihuman-claim {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--ink-2); padding: 2px 0;
+}
+.ihuman-claim .dim { color: var(--ink-3); }
+.claim-btn {
+  font-family: var(--sans); font-size: 12px; cursor: pointer;
+  color: var(--gold); background: transparent;
+  border: 1px solid var(--gold-dim); border-radius: 999px; padding: 4px 12px;
+}
+.claim-btn:hover { border-color: var(--gold); }
+.claim-btn:disabled { opacity: .5; cursor: default; }
+.narrate.doing.dim { color: var(--ink-3); }

@@ -39,9 +39,9 @@
  */
 
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 import { hubJsonPath } from './hub-client.mjs';
 
 const HTTP_TIMEOUT_SEC = 120;      // 命令 HTTP 超时（转发壳同款固定值；调用方超时另算）
@@ -51,6 +51,43 @@ const DOORBELL_PERIOD_MS = 10_000; // 门铃心跳（TTL 30s，daemon 侧定）
 const DAEMON_LOG_REL = join('logs', 'femo_daemon.log');   // 与 Python 代拉同一落点
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function findExecutableOnPath(name, dirs) {
+  for (const dir of dirs) {
+    try {
+      const full = join(dir, name);
+      accessSync(full, constants.X_OK);
+      return full;
+    } catch { /* 下一个 */ }
+  }
+  return null;
+}
+
+/** python 可执行解析（2026-10-10 mac 实案收口）：FEMO_PYTHON env 显式指定 >
+ *  python3 > python——PATH 逐目录扫描 + mac/linux 常见安装位兑底。返回绝对路径
+ *  或 null（找不到时调用方要响亮报错，别静默）。背景：mac 缺省只有 python3
+ *  没有 python，spawn('python') ENOENT 且无人接 error 事件会把整个服务打崩；
+ *  解析成绝对路径顺带给 Chrome 拉起的窄 PATH 场景兑了底。 */
+export function resolvePythonExe() {
+  const fromEnv = process.env.FEMO_PYTHON;
+  if (fromEnv) {
+    // 显式指定最优先：带路径分隔符的按原样交出，裸名按 PATH 找；验不动也
+    // 原样交出（spawn 侧 error 处理会响亮留痕），绝不静默改写用户意图。
+    if (isAbsolute(fromEnv) || fromEnv.includes(sep)) return fromEnv;
+    return findExecutableOnPath(fromEnv, (process.env.PATH || '').split(delimiter).filter(Boolean)) ?? fromEnv;
+  }
+  const isWin = process.platform === 'win32';
+  const names = isWin ? ['python.exe', 'python3.exe', 'python', 'python3'] : ['python3', 'python'];
+  const dirs = [
+    ...(process.env.PATH || '').split(delimiter).filter(Boolean),
+    ...(isWin ? [] : ['/usr/bin', '/usr/local/bin', '/opt/homebrew/bin']),
+  ];
+  for (const name of names) {
+    const hit = findExecutableOnPath(name, dirs);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 /** 一发 JSON（GET/POST）；返回 {status, body, raw}。连接类失败抛错（调用方分拣）。
  *  agent:false + 显式 Content-Length 两件都是给 Python http.server 的：其一，
@@ -197,7 +234,7 @@ export async function setDaemonSetting(femoRoot, callerHost, key, value) {
  * @param {string}  [opts.pushUrl]  本宿主收件口完整 URL（门牌：急件上门用）。心跳与它
  *                          无关——全员照起（2026-09-27 起），不传=自取户空门牌只报
  *                          在线（见文件头门铃段；旧注「传入则开门铃心跳」已作废）
- * @param {string}  [opts.python]   python 可执行（缺省 FEMO_PYTHON env > 'python'）
+ * @param {string}  [opts.python]   python 可执行（缺省 resolvePythonExe：FEMO_PYTHON env > python3 > python）
  * @param {(eventType: string, data: unknown) => void} [opts.onEvent] 引擎事件上抛
  * @param {(line: string) => void}   [opts.onEngineLine] 保留兼容（引擎 stderr 现归 daemon 日志）
  * @param {(line: string) => void}   [opts.onEngineStderr] 保留兼容（同上）
@@ -213,7 +250,10 @@ export class DaemonClient {
     this.hostManifestPath = opts.hostManifestPath || '';
     this.dataDir = opts.dataDir || '';
     this.pushUrl = opts.pushUrl || '';
-    this.pythonPath = opts.python ?? process.env.FEMO_PYTHON ?? 'python';
+    // python 解析唯一口径（resolvePythonExe）：opts.python 显式传入 > FEMO_PYTHON
+    // env > python3 > python。解析不到先落 'python'，让 spawn 侧 error 处理
+    // 响亮报错（error 已接住，不再崩服务本体）。
+    this.pythonPath = opts.python ?? resolvePythonExe() ?? 'python';
     this.onEvent = opts.onEvent;
     this.onEngineLine = opts.onEngineLine;
     this.onEngineStderr = opts.onEngineStderr;
@@ -269,7 +309,11 @@ export class DaemonClient {
     const child = spawn(this.pythonPath, argv,
       { cwd: this.femoRoot, env, detached: true, windowsHide: true, stdio: ['ignore', logf, logf] });
     child.unref();
-    this.log(`daemon spawned (pid=${child.pid}) log=${logPath}`);
+    // error 必须有人接：ENOENT（缺 python）等拉起失败原是 unhandled 'error'
+    // event，直接把宿主服务打崩（2026-10-10 mac 实案）——现在响亮留痕，
+    // 引擎等 ensure 的探活超时自然报「起不来」，服务本体不陪葬。
+    child.on('error', e => this.log(`daemon 拉起失败（python=${this.pythonPath}）：${e?.message ?? e} —— 引擎不可用；装 python3（mac：xcode-select --install 或 brew install python3）或设 FEMO_PYTHON 指到可用解释器后重试`));
+    this.log(`daemon spawned (pid=${child.pid ?? '未起，等 error 落痕'}) log=${logPath}`);
   }
 
   /** 跨进程代拉意图锁（2026-09-28 镜窗成群事故）：hub.json 死账谁探到谁就想
@@ -481,11 +525,16 @@ export class DaemonClient {
     this._doorbellAbort = stopFlag;
     void (async () => {
       while (!stopFlag.stop) {
-        try {
-          await httpJson(this._base, '/engine/doorbell',
-            { method: 'POST', body: { host: this.host, url: this.pushUrl }, timeoutSec: 5 });
-        } catch (e) {
-          this.log(`doorbell register failed: ${String(e.message ?? e).slice(0, 120)}`);
+        // base 为空=发现未落定（断线/重发现中）：无处敲门，安静跳过这一拍——
+        // 旧法照敲，fetch 对相对地址抛 Invalid URL，10s 一条刷屏（2026-10-12
+        // 实案：引擎孪生换防的六分钟窗口里门铃一拍没落到，散场点名看见空簿）。
+        if (this._base) {
+          try {
+            await httpJson(this._base, '/engine/doorbell',
+              { method: 'POST', body: { host: this.host, url: this.pushUrl }, timeoutSec: 5 });
+          } catch (e) {
+            this.log(`doorbell register failed: ${String(e.message ?? e).slice(0, 120)}`);
+          }
         }
         for (let i = 0; i < DOORBELL_PERIOD_MS / 100 && !stopFlag.stop; i++) await sleep(100);
       }

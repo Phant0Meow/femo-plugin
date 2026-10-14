@@ -37,7 +37,7 @@ export const PUSH_PATH = '/femo-plugin/mailbox-push';
  * 常驻引擎直连客户端（对外接口 = 旧 BridgeClient：start/send/stop/alive/
  * onEvent/onExited…）。
  * @param {object} [opts]
- * @param {string}   [opts.python]      Python 可执行名/路径（缺省 FEMO_PYTHON env > 'python'）
+ * @param {string}   [opts.python]      Python 可执行名/路径（缺省 resolvePythonExe：FEMO_PYTHON env > python3 > python）
  * @param {string}   [opts.femoRoot]    引擎根（缺省 = 仓库根）
  * @param {string}   [opts.hostManifestPath] 宿主清单（缺省 = 适配器根 web.host.manifest.json）
  * @param {(eventType: string, data: unknown) => void} [opts.onEvent] 引擎事件上抛

@@ -80,6 +80,7 @@ from femoCompiler.db_utils import (
     check_soul_id_exists as _check_soul_id_exists,
     list_all_soul_ids as _list_all_soul_ids,
     get_user_by_id as _get_user_by_id,
+    upsert_user as _upsert_user,
 )
 from femoCompiler import host_manifest as _host_manifest
 # from femoCompiler.protocol import BLOCK_KEYS as _BLOCK_KEYS  # 已退役（观察期 2026-09-27 femo2host 死代码排查）：唯一使用者 AI_REQUEST_BLOCK_KEYS 已退役
@@ -96,6 +97,7 @@ __all__ = [
     'create_runner',
     # ⑤ 角色库
     'get_soul', 'get_soul_name', 'get_user_name', 'default_user_id', 'host_name', 'list_souls', 'create_soul',
+    'upsert_user',
     # 'soul_exists',  # 已退役（观察期 2026-09-27 femo2host 死代码排查，全仓零引用）
     # ⑥ FEMO脚本发现
     'list_scripts',
@@ -257,7 +259,8 @@ def create_runner(script, *, base_dir: str, event_callback=None,
                   resume_state: Optional[dict] = None,
                   runtime_callbacks: Optional[dict] = None,
                   run_tag: str = '',
-                  host_ai_backend: bool = False) -> FEMORunner:
+                  host_ai_backend: bool = False,
+                  user_registry: Optional[dict] = None) -> FEMORunner:
     """构造 FEMORunner 并按宿主协议装配到位（原宿主「构造 + 私有属性注入」
     全流程内聚于此）。
 
@@ -275,6 +278,11 @@ def create_runner(script, *, base_dir: str, event_callback=None,
                         j<N>:ai_*），上下文拼接钉「首轮全量、之后增量」
                         （dsh harness 的窗口记忆契约）；False = 引擎直连
                         LLM 出口（user_api_* 四参生效）
+      user_registry     user 登记账 {@actor 全名: user_id}（2026-10-11 双user
+                        刀B）：开演时从演员定格账收养（类比 AI 席的
+                        actor↔session 绑定，把 User 当 Session 用）。台账
+                        user_id/user_scope/料包 user_info 全从这来；user 是
+                        运行时事实，剧本不写。缺省空账（干跑替身/裸跑）。
 
     wait_key 信箱恒开（等通道而非 stdin——与 main.py server 模式同款驱动），
     这是 human_input / actor_failed 命令投递的前提。
@@ -292,6 +300,7 @@ def create_runner(script, *, base_dir: str, event_callback=None,
         resume_state=resume_state,
         runtime_callbacks=runtime_callbacks,
         run_tag=run_tag,
+        user_registry=user_registry,
     )
     runner._human_input_event = threading.Event()
     runner._human_input_data = None
@@ -324,6 +333,10 @@ def get_user_name(user_id: str) -> str:
     """用户显示名（users 表 user_name）——投影中心的人类席位显示名用。未知返回空串。"""
     u = _get_user_by_id(str(user_id or ''))
     return str(u.get('user_name', '') or '').strip() if u else ''
+
+
+# 认领本机身份落账（2026-10-11 双user 刀H）：users 表建/改条目（db_utils.upsert_user 正身）。
+upsert_user = _upsert_user
 
 
 def default_user_id() -> str:

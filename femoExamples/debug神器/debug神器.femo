@@ -1,11 +1,10 @@
 meta:
   name = debug神器
-  owner = 001
   session = new 
 
 actors:
   ai @艾伦纳 = soul:debugmanager
-  human @猫猫 = soul:0, source:001
+  human @猫猫 = soul:0
   ai @小机 = soul:debugcoder1
   ai @小灵 = soul:debugcoder2
 

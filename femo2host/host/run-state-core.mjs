@@ -136,6 +136,10 @@ export function waitingHumanFromEvent(d) {
   return {
     waitKey: String(d.wait_key ?? ''),
     nodeName: typeof d.node_name === 'string' ? d.node_name : undefined,
+    // actor（2026-10-10 随行格）：引擎报的执行者显示名，原样随行；交卷时
+    // 透传 post_speech 信封（mailbox.actor 只入账不路由）。老引擎无此键时
+    // 为 undefined，交卷侧自然不填。
+    actor: typeof d.actor_name === 'string' && d.actor_name ? d.actor_name : undefined,
     context: typeof d.context === 'string' ? d.context : '',
     memory: typeof d.memory === 'string' ? d.memory : '',
     showprompt: typeof d.showprompt === 'string' ? d.showprompt : undefined,

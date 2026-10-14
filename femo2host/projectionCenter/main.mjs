@@ -6,25 +6,38 @@
  * 分发器只转调：等待帧→composer.applyWaiting、回执→composer.applyInputResult、
  * 名册→sessions.applySessionsPayload、print 家族→debug-panel，其余就地记账。
  */
-import { S } from './state.mjs';
+import { S, WIN_BYTES, PAINT_BYTES } from './state.mjs';
 import { render } from './render.mjs';
 import { applyWaiting, applyInputResult, updateComposer } from './composer.mjs';
 import { dbgLocal, dbgAppend, dbgSetItems, dbgClearAll, dbgReconnectRefresh } from './debug-panel.mjs';
 import { startSessions, applySessionsPayload } from './sessions.mjs';
-import { subscribeCurrent, requestJobs, requestRange, refreshViewsSoon, applyJobs, applyViews, updateJobMeta, loadChronicaView } from './panels.mjs';
+import { subscribeCurrent, requestJobs, requestViews, requestRange, refreshViewsSoon, applyJobs, applyViews, updateJobMeta, loadChronicaView } from './panels.mjs';
+import { ensureLogin, initIdentityDlg, identitySyncMsg, myUserId, myUserName, myDeviceId } from './identity.mjs';
+import { claimMenuItems } from './util.mjs';
 
 const elConn = document.getElementById('conn');
 const elConnText = document.getElementById('connText');
 // https 下必须 wss（tailscale serve 等反代场景），否则浏览器拦混合内容；
 // 没有主机名（异常直开）才落本机缺省口。
-// ?win=（2026-10-08 快照窗口化）：告诉 hub 本连接的快照只送头尾各 WIN_BYTES
-// 字节、中间省略（elided 元数据随快照回，render 画省略号+展开按钮）。桌面/
-// 手机一律窗口化（用户拍板「投影中心整个都这样显示」）——电脑只是网快，
+// ?win=（2026-10-08 快照窗口化）：告诉 hub 本连接的快照只送头尾各预算字节、
+// 中间省略（elided 元数据随快照回，render 画省略号+展开按钮）。首屏预算用
+// PAINT_BYTES（2026-10-12 第二刀：256KB——手机链路 0.5 秒级咬住首屏；单侧
+// 1MB 的形态由展开钮按请求带 WIN_BYTES 保住）。预算两本账住 state.mjs。
+// 桌面/手机一律窗口化（用户拍板「投影中心整个都这样显示」）——电脑只是网快，
 // 形态完全一致；不带参的旧连接 hub 仍回全量（零回归）。
-const WIN_BYTES = 1024 * 1024;
-const WS_URL = location.host
-  ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/?win=' + WIN_BYTES
-  : 'ws://127.0.0.1:8790/?win=' + WIN_BYTES;
+// ?defer=1（2026-10-12 加载顺序拍板「先加载 job 和视角菜单，再去加载对话
+// 记录」）：自管 boot——hub 握手时不推快照，页面 onopen 先 ctrl:jobs（应答
+// 顺带要 views，两帧几 KB 先到先画）后 ctrl:view（快照最后到）；不带的连接
+// （dsh 投影窗/老页面）握手即推快照，零回归。
+// 连接串改函数（2026-10-11 刀G）：?u= 登录 user 随线首签——快照在握手即推，
+// user-login 帧赶不上首屏（别人的等待段会漏进首屏行），身份必须连接自带。
+// 每次 connect() 现算：首访要等登录门放行后才有身份，模块常量算不出这个时序。
+function wsUrl() {
+  const base = location.host
+    ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host
+    : 'ws://127.0.0.1:8790';
+  return base + '/?win=' + PAINT_BYTES + '&defer=1&u=' + encodeURIComponent(myUserId());
+}
 let backoff = 500;
 let elideSeq = 0;   // 省略段对账 etok：每次快照 +1，rows-range 应答按它对号
 
@@ -44,7 +57,7 @@ let elideSeq = 0;   // 省略段对账 etok：每次快照 +1，rows-range 应�
 // 快照，等于自动替用户刷新了页面。
 const HB_POLL_MS = 15000;     // 探活拍：每拍向 hub 发一次 jobs 问询兼续命
 const HB_MAX_PENDING = 3;     // 欠账线：连着 3 问一帧未回，管道判死
-const HB_PROBE_MS = 4000;     // 回前台归期：欠账在身时给 4s（活 hub 应答毫秒级）
+const HB_PROBE_MS = 4000;     // 回前台补问归期：补发的问询给 4s（活 hub 应答毫秒级）
 let pendingPolls = 0;         // 已发问未听到任何回音的问询数（任意帧皆算回音）
 
 function sendPoll() {
@@ -76,19 +89,25 @@ function heartbeat() {
 }
 
 function initHeartbeat() {
-  // 手机锁屏/切后台回来：若线上还欠着应答，给 4 秒归期——活 hub 应答毫秒级，
-  // 到点没回就是死管道，拆线重连拿新快照（隔久了本来也该重同步）；账清白就
-  // 先探一拍（应答顺带把场次清单也刷新了）。
+  // 手机锁屏/切后台回来：线上还欠着应答就当场拆线——活 hub 的应答毫秒级，
+  // 回前台还欠着基本就是冻结期间养出来的死管道；就算撞上「缓冲帧还没派发
+  // 完」的时序，误判代价也只是多一次幂等重同步（重连自带新快照，等于自动
+  // 刷新）。2026-10-13 手机实案「最小化回来不收新行、非得手刷」：原 4 秒
+  // 归期太宽，恢复要确定，不靠竞态运气。
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (!S.ws || S.ws.readyState !== 1) return;
     if (pendingPolls > 0) {
+      teardownAndReconnect('回到前台：欠着 ' + pendingPolls + ' 问无回音，判死重连');
+    } else {
+      // 账面清白也补一发问询+短归期：冻结期间管道死掉、欠账恰好清零的窗口，
+      // 原来只能等 15s 拍 ×3 攒满欠账线（最坏 45s）才判死；现在 4s 内定生死
+      // （应答顺带把场次清单也刷新了）。
+      sendPoll();
       setTimeout(() => {
         if (pendingPolls > 0 && S.ws && S.ws.readyState === 1)
-          teardownAndReconnect('回到前台：欠着 ' + pendingPolls + ' 问无回音，判死重连');
+          teardownAndReconnect('回到前台：补问 ' + pendingPolls + ' 拍无回音，判死重连');
       }, HB_PROBE_MS);
-    } else {
-      sendPoll();
     }
   });
   setInterval(heartbeat, HB_POLL_MS);
@@ -130,7 +149,7 @@ function mirrorRow() {
   const topbar = document.querySelector('.topbar');
   if (!tail || !topbar) return;
   const src = topbar.querySelectorAll(
-    ':scope > .runctl, :scope > [data-act="theme"], :scope > [data-act="reload"], :scope > .dbg-wrap');
+    ':scope > .runctl, :scope > [data-act="theme"], :scope > [data-act="reload"], :scope > [data-act="identity"], :scope > [data-act="claim"], :scope > .dbg-wrap');
   for (const n of src) {
     const c = n.cloneNode(true);
     c.removeAttribute('id');
@@ -148,6 +167,7 @@ function reloadPage(btn) {
   location.reload();
 }
 // 一份监听管两排（顶/底克隆都吃）：模块级委托，页尾镜像何时入住都不怕。
+let openIdentityDlg = null;   // initIdentityDlg 装好才有（boot 在 ensureLogin 里）
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('.topbtn[data-act]');
   if (!btn) return;
@@ -157,7 +177,140 @@ document.addEventListener('click', (e) => {
     case 'stop': actStop(btn); break;
     case 'theme': cycleTheme(); break;
     case 'reload': reloadPage(btn); break;
+    case 'identity': if (openIdentityDlg) openIdentityDlg(); break;
+    case 'claim': claimActorMenu(btn); break;
   }
+});
+// ── 认领角色（2026-10-11 双user 刀I，用户拍板）──────────────────────────
+// 需求原话：「对于当前剧本，如果里面有人类 actor，就显示这个按钮，来选择当前
+// 设备的投影中心绑定哪个 actor……如果有别人绑定过的 actor，应显示（已被别人
+// 绑定）」「这个按钮可以把未绑定的角色认领给当前 user id」。本机登录 user 就是
+// 认领的缺省（刀E 裁决「记住投影中心的登录 User，人类 Actor 默认就这个 User」）。
+// 数据全在 hub：剧本人类名单随 views 载荷下来（flow_start 由桥捎带、存
+// cast.json——页面不认剧本、不解析剧本）、绑定账现取 /sessions/actor-preferences；
+// 认领写 /sessions/actor-preference，与席位认领钮（composer.ihumanClaim）同一
+// 路：human 型条目、user_id=登录 user、device_id 过刀F 认领闸 + 刀I 抢绑闸。
+// 显隐与点亮：顶/底两实例按类全场刷（mirrorRow 镜像）；剧本有 human 才现身。
+function refreshActorBtn() {
+  const humans = Array.isArray(S.scriptHumans) ? S.scriptHumans : [];
+  const inChronica = !!S.currentView && String(S.currentView).indexOf('chronica:') === 0;
+  const uid = myUserId();
+  const mine = uid ? humans.filter(a => {
+    const b = S.actorBindings[a];
+    return !!b && String(b.type || '') === 'human' && String(b.user_id || '') === uid;
+  }) : [];
+  const show = humans.length > 0 && !inChronica;   // 整场回放无单场剧本，不显
+  const tip = mine.length ? ('已认领 ' + mine[0] + '（点击更换）') : '认领角色';
+  document.querySelectorAll('.actorbtn').forEach(el => {
+    el.hidden = !show;
+    el.dataset.tip = tip;
+    el.setAttribute('aria-label', tip);
+    el.classList.toggle('on', mine.length > 0);
+  });
+}
+// 绑定账拉取（钮点亮与下拉内容都吃它）：本地小文件 REST，序列号防乱序回写。
+let bindSeq = 0;
+async function fetchActorBindings() {
+  const seq = ++bindSeq;
+  try {
+    const out = await fetch('/sessions/actor-preferences').then(x => x.json());
+    if (seq !== bindSeq) return null;   // 迟到的应答：作废（后发先至）
+    S.actorBindings = (out && out.bindings) || {};
+    return S.actorBindings;
+  } catch (e) {
+    dbgLocal('演员绑定账拉不到：' + (e && e.message ? e.message : e));
+    return null;
+  }
+}
+// 钮态刷新 = 拉账 + 重画。剧本没有人类角色时不发请求（名单空=钮恒隐）。
+async function refreshActorState() {
+  if ((S.scriptHumans || []).length) await fetchActorBindings();
+  else S.actorBindings = {};
+  refreshActorBtn();
+}
+// 认领角色下拉：剧本人类角色 × 绑定账逐条对号——没主的可点（认到本机 user）、
+// 自己的标「（我）」、别人绑的置灰「（已被别人绑定）」。点条目=写绑定账；成功
+// 就地重画（席位点亮由 hub 认领伴生重播带起来），失败在菜单里响亮不静默。
+// 菜单皮肤与屏内定位复用开始钮的 dd-menu + placeMenu。
+async function claimActorMenu(btn) {
+  let menu = document.getElementById('claimMenu');
+  if (menu) { menu.remove(); return; }   // 开着再点=收起
+  const humans = Array.isArray(S.scriptHumans) ? S.scriptHumans : [];
+  const uid = myUserId();
+  if (!humans.length) { dbgLocal('认领角色：当前剧本没有人类角色，不用认领'); return; }
+  if (!uid) { dbgLocal('认领角色：还没有本机身份（登录后再试）'); return; }
+  const bindings = await fetchActorBindings();
+  if (!bindings) return;
+  const nm = myUserName();
+  menu = document.createElement('div');
+  menu.className = 'dd-menu';
+  menu.id = 'claimMenu';
+  document.body.appendChild(menu);
+  let items = [];
+  let errText = '';
+  const paint = (bind) => {
+    items = claimMenuItems(humans, bind, uid);
+    menu.innerHTML =
+      '<div class="dd-group"><span>' +
+      esc('本机身份 ' + (nm ? nm + '（' + uid + '）' : uid)) + '</span></div>' +
+      items.map(it =>
+        '<button type="button" class="dd-item' + (it.state === 'mine' ? ' on' : '') + '"' +
+        ' data-actor="' + esc(it.actor) + '"' + (it.state === 'taken' ? ' disabled' : '') + '>' +
+        esc(it.label) + '</button>').join('') +
+      (errText ? '<div class="ihuman-note err">' + esc(errText) + '</div>' : '');
+    placeMenu(btn, menu);
+  };
+  paint(bindings);
+  menu.addEventListener('click', async (e) => {
+    const b = e.target.closest('button.dd-item');
+    if (!b || b.disabled) return;
+    const actor = b.getAttribute('data-actor');
+    const it = items.find(x => x.actor === actor);
+    if (it && it.state === 'mine') { dbgLocal(actor + ' 已经是你认领的角色，不用重复认领'); return; }
+    b.disabled = true;
+    try {
+      const r = await fetch('/sessions/actor-preference', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: 'projection', sid: uid, actor, type: 'human',
+                               user_id: uid, device_id: myDeviceId() }),
+      });
+      const out = await r.json().catch(() => null);
+      if (!out || out.ok === false) throw new Error((out && out.error) || ('HTTP ' + r.status));
+      errText = '';
+      dbgLocal('已认领 ' + actor + '（user=' + uid + '）——席位即时点亮；'
+        + '台账 user 归属随下一场开演定格');
+      paint((await fetchActorBindings()) || S.actorBindings);
+      refreshActorBtn();
+    } catch (err) {
+      b.disabled = false;
+      errText = '认领失败：' + (err && err.message ? err.message : err);
+      paint(S.actorBindings);
+    }
+  });
+  // 点外面/Esc 收起（一次性监听，收起即拆；开着再点由上面的收起分支管）
+  const close = (ev) => {
+    if (ev.type === 'keydown' && ev.key !== 'Escape') return;
+    if (ev.type === 'click' && menu.contains(ev.target)) return;
+    menu.remove();
+    document.removeEventListener('click', close);
+    document.removeEventListener('keydown', close);
+  };
+  setTimeout(() => {
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', close);
+  }, 0);
+}
+// 身份改设（identity.mjs 对话框保存后广播）：重发设备登记帧（设备号不变、
+// 换 user 以最后一次为准）+ 重绘——席位点亮/认领钮状态/chronica「我」标注都
+// 是按身份现算的，render 一轮全部跟上。WS 没开也不愁：下次重连 onopen 照报。
+// 认领角色钮同拍重刷（换了 user，「我认领的」跟着换）。boot 放行那拍也刷一次。
+document.addEventListener('femo-identity-changed', () => {
+  const m = identitySyncMsg();
+  refreshActorState();
+  if (!m) return;
+  if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(m));
+  dbgLocal('本机身份已更新：' + m.user_id + (m.name ? '（' + m.name + '）' : '') + '，已重新登记');
+  render();
 });
 function initTheme() {
   const qp = new URLSearchParams(location.search);
@@ -342,20 +495,34 @@ async function actStop(btn) {
 }
 
 function connect() {
-  setConn(false, '连接中… ' + WS_URL);
-  try { S.ws = new WebSocket(WS_URL); } catch (e) { retry(); return; }
+  setConn(false, '连接中… ' + wsUrl());
+  try { S.ws = new WebSocket(wsUrl()); } catch (e) { retry(); return; }
   S.ws.onopen = () => {
     backoff = 500;
     pendingPolls = 0;   // 新线开张，欠账清零
     setConn(true, '已连接');
-    subscribeCurrent();
+    // 加载顺序（2026-10-12 用户拍板「必须先加载 job 和视角菜单。把这个加载
+    // 清楚可以选择了，再去加载对话记录」）：先要两份清单，两帧小（几 KB 级）、
+    // 先到先画；订阅（快照=对话记录）最后发——hub 对 defer 连接不推握手
+    // 快照，按请求序入队、WS 严格按序投递，快照帧无论多大都排在清单帧
+    // 后面，慢链路上不再出现「对话上墙了、菜单还空着」。views 单独提前发
+    // 一份（applyJobs 应答里还会再发一次，幂等）——不然视角菜单要等 jobs
+    // 应答后才去要，还是排在大快照后面。
     requestJobs();
+    requestViews();
+    subscribeCurrent();
     // URL 带场次（分享/刷新）= 一次「选场次」：同步给 hub 联动换绑——不然
     // 场次下拉显示 j1948、god:<host> 还挂在上一次的 session 上，内容对不上
     // （2026-09-22「点哪个显示的不是那场」的刷新变体）。
     if (S.selectedJob && S.ws && S.ws.readyState === 1)
       S.ws.send(JSON.stringify({ ctrl: 'bind-job', job: S.selectedJob }));
     if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ ctrl: 'sessions' }));   // 主会话面板清单
+    // 设备登记随线上报（2026-10-11 刀F）：登录门放行与每次重连都重新登记——
+    // last_seen 跟着新鲜，hub 重启后账本由设备重连自动续上；没登录不发。
+    // 登录门放行先于 connect()，所以「刚登录那拍」的上报也走这里，不用两条路。
+    // 帧形状单源 identitySyncMsg（身份设置框保存后的重报同吃一份）。
+    const idmsg = identitySyncMsg();
+    if (idmsg && S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(idmsg));
     dbgReconnectRefresh();   // 浮层开着时重连补历史
   };
   S.ws.onmessage = (ev) => {
@@ -378,7 +545,8 @@ function connect() {
                (j.session ? ' 账本=' + j.session : ''));
       S.currentJobId = j.job; if (j.view) S.currentView = j.view;
       if (Array.isArray(j.hosts)) S.knownHosts = j.hosts.slice();
-      S.waitingSeats = normWaiting(j.waiting);   // 快照捎带：刷新/切视角即刻接上等待席位
+      S.waitingSeats = normWaiting(j.waiting);   // 快照捎带：刷新/切视角即刻接上等待席位（输入卡=席位直画，2026-10-12 换轴）
+      updateComposer();
       S.rows = j.rows || [];
       // 窗口化省略段（2026-10-08）：hub 只送了头尾时，把中间的账记下来——
       // render 在分界画省略号+展开按钮，rows-range 增量按这份账对号入座。
@@ -405,7 +573,7 @@ function connect() {
       render(); return;
     }
     if (j.ctrl === 'jobs') { applyJobs(j); return; }
-    if (j.ctrl === 'views') { applyViews(j); return; }
+    if (j.ctrl === 'views') { applyViews(j); refreshActorState(); return; }
     if (j.ctrl === 'sessions') { applySessionsPayload(j); return; }   // 主会话面板（含 announce/bind 变化广播）
     if (j.ctrl === 'bind-result') { return; }   // 失败也等广播的 sessions 校正，无需提示
     if (j.ctrl === 'hosts') { if (Array.isArray(j.hosts)) S.knownHosts = j.hosts; render(); return; }
@@ -423,6 +591,7 @@ function connect() {
       return;
     }
     if (j.ctrl === 'rows-range') {   // 省略段展开到货（2026-10-08）：按 token 对号，头尾各归各位
+      if (S.elide && S.elide.chronica != null) return;   // 整场回放的展开走 REST（panels），WS 应答不适用
       if (!S.elide || j.tok !== S.elide.etok || !Array.isArray(j.rows)) return;
       S.elide._busy = false;
       const rows = j.rows;
@@ -461,19 +630,26 @@ function connect() {
 function retry() { setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 5000); }
 
 // ── boot：全页唯一的「触发」集中地（拆分纪律：模块顶层只准定义与注册）────
+// 登录门前置（2026-10-11 双user 刀E）：没身份先拦住，输入 User ID 才放行
+// 整页初始化——主题/镜像这些纯显示的先走，连 hub 与会话面板等人到了再启。
 mirrorRow();   // 先镜像后初始化：主题点亮等按类全场刷的逻辑才罩得住页尾克隆
 initTheme();
 initHeartbeat();
-startSessions();
-// 省略段展开按钮（2026-10-08 窗口化）：头侧按钮向下加一块、尾侧按钮向上加
-// 一块，各 1MB（连接预算）；中间没货了 hub 回 met，省略号自动退休。
-document.addEventListener('click', (e) => {
-  const b = e.target.closest('.elide-btn');
-  if (b) requestRange(b.getAttribute('data-elide') === 'up' ? 'up' : 'dn');
+ensureLogin(() => {
+  openIdentityDlg = initIdentityDlg();   // 身份设置框（顶/底栏 data-act=identity 的正文）
+  refreshActorBtn();   // 认领角色钮起步态（hidden 压着；views 一到即按剧本人多寡现身）
+  startSessions();
+  // 省略段展开按钮（2026-10-08 窗口化）：头侧按钮向下加一块、尾侧按钮向上加
+  // 一块，各 1MB（连接预算）；中间没货了 hub 回 met，省略号自动退休。
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('.elide-btn');
+    if (b) requestRange(b.getAttribute('data-elide') === 'up' ? 'up' : 'dn');
+  });
+  // URL 带整场视角（分享/刷新）：直接拉整场快照（不走 WS 订阅）；hub 不可达
+  // 时 dbgLocal 留痕，重连后不自动重试（刷新即重试）。台账号按前缀长度现取
+  // （09-29 起写死 slice(10) 削掉首位的差一错误，2026-10-12 夹具实证修正）。
+  if (S.currentView && String(S.currentView).indexOf('chronica:') === 0)
+    loadChronicaView(String(S.currentView).slice('chronica:'.length));
+  connect();
 });
-// URL 带整场视角（分享/刷新）：直接拉整场快照（不走 WS 订阅）；hub 不可达
-// 时 dbgLocal 留痕，重连后不自动重试（刷新即重试）。
-if (S.currentView && String(S.currentView).indexOf('chronica:') === 0)
-  loadChronicaView(String(S.currentView).slice(10));
-connect();
 setInterval(render, 120); // 打字机刷新

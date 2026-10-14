@@ -159,6 +159,11 @@ class AsyncEngine:
         self._throttle_locks: Dict[str, asyncio.Lock] = {}
         self._last_call_time: Dict[str, float] = {}
         self._throttle_meta_lock = threading.Lock()
+        # ── 在途线程计数（2026-10-13 遗弃语义）：收场不再等线程下班（shutdown
+        # 改 wait=False），但「遗弃了几个」必须点名留痕——提交时 +1、线程退场
+        # finally -1，shutdown 时读差值响亮报数。
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
         
         
         
@@ -209,26 +214,36 @@ class AsyncEngine:
     #     return await loop.run_in_executor(self.process_pool, func, *args, **kwargs)
     # ━━━ 观察期退役段结束：run_in_process ━━━
 
+    def _thread_entry(self, func: Callable, args: tuple, kwargs: dict):
+        """线程体：包一层 asyncio.run（函数内部可能用 asyncio）。退场时在途计数减一。"""
+        import asyncio
+        async def _runner():
+            return func(*args, **kwargs)
+        try:
+            return asyncio.run(_runner())
+        finally:
+            with self._inflight_lock:
+                self._inflight -= 1
+
+    def submit_in_thread(self, func: Callable, *args, **kwargs):
+        """同 run_in_thread 的线程提交，但返回底层 concurrent Future、不 await。
+
+        接续模式（2026-10-13 拍板「遗弃/接续」停止语义）专用：协程侧
+        ``await asyncio.wrap_future(cf)``，取消只取消协程、不取消线程——
+        future 由此可以登记进接续登记簿（func_registry），被续跑方重新
+        await 接上，或跑完后由 done-callback 收割结果存档。"""
+        with self._inflight_lock:
+            self._inflight += 1
+        return self.thread_pool.submit(self._thread_entry, func, args, kwargs)
+
     async def run_in_thread(self, func: Callable, *args, **kwargs) -> Any:
         """
         将快速函数或同步 I/O 提交到线程池。
         为每次调用创建独立的事件循环，确保函数内部能正常使用 asyncio。
         """
-        from functools import partial
         print(f"[AsyncEngine] 🧵 分配同步 I/O 或 AI 调用到线程池 (func={getattr(func, '__name__', func)})")
-
-        def _wrapper(*a, **kw):
-            import asyncio
-            async def _runner():
-                return func(*a, **kw)
-            return asyncio.run(_runner())
-
-        loop = asyncio.get_running_loop()
-        if kwargs:
-            wrapped = partial(_wrapper, *args, **kwargs)
-            return await loop.run_in_executor(self.thread_pool, wrapped)
-        else:
-            return await loop.run_in_executor(self.thread_pool, _wrapper, *args)
+        cf = self.submit_in_thread(func, *args, **kwargs)
+        return await asyncio.wrap_future(cf)
 
     # ━━━ 已退役·观察期（2026-09-26 起）━━━ run_func：自称"@func 通用执行入口"，
     # 实际全仓零调用（双窗口交叉扫描+逐项复核）——现行 @func 全部直接走 run_in_thread。
@@ -318,7 +333,22 @@ class AsyncEngine:
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
         # ━━━ 已退役·观察期（2026-09-26 起）━━━ 随 process_pool 创建行一并退役（见 __init__ 注）。
         # self.process_pool.shutdown(wait=True)
-        self.thread_pool.shutdown(wait=True)
+        # ━━━ 观察期退役段结束：process_pool.shutdown ━━━
+        # ── 遗弃语义（2026-10-13 拍板，三病案同根治）：收场不再等函数线程下班。
+        # 旧法 shutdown(wait=True) 把 worker 退场时间绑给最慢的在跑线程——睡
+        # 100~300 秒的选人函数一被暂停就撞 job_pause 的 join 上限，触发强停
+        # 自尽整个引擎（2734 场实锤，暂停 10.2s join 打满 → os._exit → 重生）。
+        # 新法：不等、不杀（Python 也杀不了线程），在途线程遗弃后台自灭；
+        # 接续模式的调用完成后由 done-callback 把结果登记进 func_registry
+        # 供续跑取用。cancel_futures 撤掉还在排队的（没开跑的不再开跑）。
+        # wait=False 后本池不再收新活——本引擎对象随 run 结束一并废弃，无
+        # 后续提交方（wait_empty 落库等待在本调用之前已经完成）。
+        with self._inflight_lock:
+            inflight = self._inflight
+        if inflight:
+            print(f"[AsyncEngine] ⏹ 遗弃 {inflight} 个在跑线程（结果作废，后台自灭；"
+                  f"接续模式的调用完成后结果会登记进接续登记簿供续跑取用）")
+        self.thread_pool.shutdown(wait=False, cancel_futures=True)
 
 
 # ============================================================

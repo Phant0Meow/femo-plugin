@@ -5,7 +5,7 @@
  * 依赖方向：本件 import composer（applyViews 时同步等待草稿）与
  * debug-panel（dbgLocal 诊断行）；sessions 反向 import 本件——环不存在。
  */
-import { S } from './state.mjs';
+import { S, WIN_BYTES, PAINT_BYTES } from './state.mjs';
 import { esc } from './util.mjs';
 import { render } from './render.mjs';
 import { dbgLocal } from './debug-panel.mjs';
@@ -134,7 +134,7 @@ const ddView = makeDropdown('view', (v) => {
     const u = new URL(location.href);
     u.searchParams.set('view', v);
     history.replaceState(null, '', u);
-    loadChronicaView(v.slice(10));
+    loadChronicaView(v.slice('chronica:'.length));   // 前缀长度现取（09-29 起写死 slice(10) 削掉台账号首位的差一错误，2026-10-12 夹具实证修正）
     return;
   }
   S.currentView = v;
@@ -147,9 +147,16 @@ const ddView = makeDropdown('view', (v) => {
 
 // 整场快照：REST 拉取 + 填充时间线。直播/等待态不适用（多 job 拼接无当前
 // 等待一说）；拉不到响亮报错，不静默空屏。
+// 窗口化（2026-10-12 补刀）：10-08 那刀只盖了 WS 单场路径，整场回放这条
+// REST 拼接被漏在外面——14MB 的台账场次手机上照旧拉全量（用户报「省略没
+// 起到效果」的根因）。现在带 ?win= 拉头尾，中间省略号+展开钮与单场同形态；
+// 首屏预算 PAINT_BYTES（秒咬），展开按请求带 WIN_BYTES（单侧 1MB 形态）。
+// elided 的边界是**拼接列表的位置**不是行号（多本 job 拼接行号撞号，S.elide
+// 带 chronica 标记，render 按位置切、展开按位置插），展开走 /chronica/range。
 export async function loadChronicaView(sid) {
   try {
-    const r = await fetch('/chronica/view?session=' + encodeURIComponent(sid));
+    const r = await fetch('/chronica/view?session=' + encodeURIComponent(sid) +
+                          '&win=' + PAINT_BYTES);
     const j = await r.json();
     if (!j || !Array.isArray(j.rows)) throw new Error('bad payload');
     S.currentView = 'chronica:' + sid;
@@ -157,6 +164,25 @@ export async function loadChronicaView(sid) {
     S.currentPlay = '';             // 各 job 的 play_start 是章节头，不当本剧名
     S.chronicaSession = Number(sid);
     S.rows = j.rows;
+    S.elide = null;
+    if (j.elided && j.rows.length) {
+      // 边界两本账（2026-10-12）：hub 回的 elided 是**全量列表**的下标
+      // （head_end=头段末行、tail_start=尾段首行），页面 S.rows 是窗口化后的
+      // 短列表——尾段在短列表里的下标=头段长度=head_end+1，不能拿全量下标
+      // 直接切（会越界，render 当换场竞态把省略号摘掉）。headEnd 双重语义：
+      // 短列表头段末行下标 == 展开请求的 lo（mid 从 lo+1 起）；tailStartFull
+      // 是展开请求的 hi（mid 到 hi 止），随尾侧展开递减。
+      S.elide = {
+        chronica: Number(sid),      // 位置对账模式：展开走 REST
+        headEnd: j.elided.head_end,
+        tailStart: j.elided.head_end + 1,   // 短列表里尾段首行下标=省略块落点
+        tailStartFull: j.elided.tail_start,
+        rows: j.elided.rows || 0, bytes: j.elided.bytes || 0,
+        etok: 0, _busy: false,
+      };
+      dbgLocal('整场窗口化：中间省略 ' + S.elide.rows + ' 条（约 ' +
+               Math.max(1, Math.round(S.elide.bytes / 1024)) + 'KB），点省略号两侧可展开');
+    }
     S.liveBlocks.clear();
     S.snapSeen = true;
     updateJobMeta();
@@ -181,10 +207,15 @@ export function requestJobs() {
   if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ ctrl: 'jobs' }));
 }
 // 省略段展开（2026-10-08 快照窗口化配套）：向 hub 要中间的一段。dir 'dn'=头段
-// 向下加一块、'up'=尾段向上加一块，各按连接预算（?win=）切块、跨线行整行带走。
-// 一次一发（_busy 到货才放）防连点刷屏；token 让迟到的应答对不上号时安静作废。
+// 向下加一块、'up'=尾段向上加一块，跨线行整行带走。一次一发（_busy 到货才放）
+// 防连点刷屏；token 让迟到的应答对不上号时安静作废。
+// 预算两本账（2026-10-12 第二刀）：首屏按连接预算（PAINT_BYTES，手机秒咬），
+// 展开钮按请求带 WIN_BYTES（单侧 1MB 拍板形态）——hub ctrl range 与
+// /chronica/range 都收 per-request win。单场走 WS（行号对账）、整场走 REST
+// （位置对账——多本 job 拼接行号撞号）。
 export function requestRange(dir) {
   if (!S.elide || S.elide._busy) return;
+  if (S.elide.chronica != null) { chronicaRange(dir); return; }
   if (!S.ws || S.ws.readyState !== 1) return;
   S.elide._busy = true;
   dbgLocal('展开省略段 ' + (dir === 'up' ? '↑（尾侧向上）' : '↓（头侧向下）') + ' …');
@@ -192,8 +223,50 @@ export function requestRange(dir) {
     ctrl: 'range', dir: dir === 'up' ? 'up' : 'dn',
     head_end: S.elide.headEnd, tail_start: S.elide.tailStart,
     job: S.selectedJob ? Number(S.selectedJob) : undefined,
+    win: WIN_BYTES,
     tok: S.elide.etok,
   }));
+}
+// 整场回放的省略段展开（2026-10-12）：REST 一问一答，无订阅语义（整场回放
+// 本就是复盘镜头）。请求边界用**全量列表**下标（lo=headEnd=mid 起点前一位、
+// hi=tailStartFull=mid 终点，随两侧展开各自推进）；合并用**短列表**下标：
+// dn 块插在头边界之后（headEnd/tailStart 同加块长）、up 块（倒序到货，转正
+// 序）插在尾边界之前（tailStart 加块长、tailStartFull 减块长）。应答回来时
+// 若已切走视角/省略账已换，安静作废。
+async function chronicaRange(dir) {
+  const sid = S.elide.chronica;
+  S.elide._busy = true;
+  dbgLocal('展开整场省略段 ' + (dir === 'up' ? '↑（尾侧向上）' : '↓（头侧向下）') + ' …');
+  try {
+    const r = await fetch('/chronica/range?session=' + encodeURIComponent(sid) +
+      '&dir=' + (dir === 'up' ? 'up' : 'dn') +
+      '&head_end=' + encodeURIComponent(S.elide.headEnd) +
+      '&tail_start=' + encodeURIComponent(S.elide.tailStartFull) +
+      '&win=' + WIN_BYTES);
+    const j = await r.json();
+    if (!S.elide || S.elide.chronica !== sid) return;   // 已切走：迟到的应答安静作废
+    S.elide._busy = false;
+    const rows = Array.isArray(j.rows) ? j.rows : [];
+    if (!rows.length) { if (j.met) S.elide = null; render(); return; }
+    S.elide.rows = Math.max(0, S.elide.rows - rows.length);   // 省略计数同步递减（块上文案跟着走）
+    if (j.dir === 'up') {
+      // up 块插在省略号正前方（tailStart 原地不动）：新块必然比先展开的块
+      // 更早，插在它们前面；尾侧省略段只剩 tailStartFull 的收缩来记账。
+      // （与 WS 路径同尺——那边 tailStart 行号移到块内最低行，=插入点原址。）
+      S.rows.splice(S.elide.tailStart, 0, ...rows.slice().reverse());
+      S.elide.tailStartFull -= rows.length;
+    } else {
+      S.rows.splice(S.elide.headEnd + 1, 0, ...rows);
+      S.elide.headEnd += rows.length;
+      S.elide.tailStart += rows.length;
+    }
+    S.elide.bytes = 0;   // 展开过就不再报字节数（页面侧无法精确记账，宁少说不少说错）
+    if (j.met) S.elide = null;   // 中间取空：头尾接上了，省略号退休
+    render();
+  } catch (e) {
+    if (S.elide) S.elide._busy = false;
+    dbgLocal('整场展开失败：' + (e && e.message ? e.message : e));
+  }
 }
 export function requestViews() {
   if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify({ ctrl: 'views', job: S.selectedJob ? Number(S.selectedJob) : undefined }));
@@ -240,19 +313,30 @@ export function applyViews(j) {
   // 行尾挂 [host] 铭牌（该角色的出场宿主集合，复用场次下拉的 .jhost）。
   // 不再按宿主分组画分割线；无分组就不存在「未标来源」垫底的问题。
   const views = j.views || [];
+  // 剧本人类演员清单（2026-10-11 双user 刀I）：hub views 载荷捎带——「认领
+  // 角色」钮的显隐与下拉数据（main.refreshActorState 读；老 hub 不带这键=
+  // 空表，钮不显零回归）。落账放在回落判断之前：任何视角下名单都照更新
+  // （钮在整场视角恒隐由 refreshActorBtn 自己判）。
+  S.scriptHumans = Array.isArray(j.humans) ? j.humans.slice() : [];
+  // 整场回放视角（chronica:<台账号>）照常填充：菜单是所有视角共用的全局
+  // 家当（2026-10-12 修——旧法在整场视角下提前 return，刷新停在旧台账场
+  // 次时清单里没有它，菜单整场永远空着；现在无论当前视角是什么菜单都填）。
   if (!views.some(x => String(x.id) === String(S.currentView))) {
-    // 已在整场视角（REST 视图不在本清单）：不动——清单刷新不能把整场视角
-    // 挤回 god（subscribeCurrent 也不发；切回正常视角才重新订阅）。
-    if (S.currentView && String(S.currentView).indexOf('chronica:') === 0) return;
-    // 回落优先 god:<host>（「刷新即真上帝视角」配套）：hub 清单挂规范 id——
-    // 回落也落成规范 id，选中态高亮、URL、快照回显三者一致。无 god:host 条目
-    // （hub 无任何会话账本/开演家没申报上帝窗）才回落裸 god（=job 账本）。
-    const was = S.currentView;
-    const gh = views.find(x => String(x.id).indexOf('god:') === 0);
-    S.currentView = gh ? String(gh.id) : 'god';
-    if (S.currentView !== was) dbgLocal('视角清单回落 ' + was + ' → ' + S.currentView);
+    // 整场视角例外（09-29 拍板保留）：清单只带最新场的整场条目，刷新停在
+    // 旧台账场次的整场回放不算失联——不能把它挤回 god；菜单已照填，要换
+    // 视角用户自己挑。其余视角清单里没有当前视角→回落：优先 god:<host>
+    // （「刷新即真上帝视角」配套）：hub 清单挂规范 id——回落也落成规范 id，
+    // 选中态高亮、URL、快照回显三者一致。无 god:host 条目（hub 无任何会话
+    // 账本/开演家没申报上帝窗）才回落裸 god（=job 账本）。
+    const isChronica = S.currentView && String(S.currentView).indexOf('chronica:') === 0;
+    if (!isChronica) {
+      const was = S.currentView;
+      const gh = views.find(x => String(x.id).indexOf('god:') === 0);
+      S.currentView = gh ? String(gh.id) : 'god';
+      if (S.currentView !== was) dbgLocal('视角清单回落 ' + was + ' → ' + S.currentView);
+    }
   }
-  updateComposer();   // 同步等待草稿（输入席显隐由 render 每轮按等待态+视角现判）
+  updateComposer();   // 同步等待草稿（输入席显隐由 render 按等待态+视角现判）
   const cur = String(S.currentView);
   // 上帝视角条目的宿主签（2026-09-22）：god:<host> 挂 [host] 铭牌，裸 god 挂
   // [最新]（跟随最新场账本的老语义）——收起的触发键也能看出是哪台的上帝窗
@@ -276,5 +360,13 @@ export function applyViews(j) {
       : '';
   };
   const items = views.map(v => ({ v: v.id, label: v.name, side: side(v) }));
+  // 触发键文案（2026-10-12 补）：视角不在清单里时触发键还挂着旧缺省文案
+  // 「上帝视角」骗人——整场回放深链指向旧台账场次（清单只带最新场的整场
+  // 条目）就是这形态，改成诚实显示当前视角。菜单条目照常全填。
   ddView.set(items, cur);
+  if (!items.some(x => String(x.v) === cur)) {
+    ddView.setLabel('<span class="dd-label">' + esc(cur.indexOf('chronica:') === 0
+      ? '整场回放（台账场次 ' + cur.slice('chronica:'.length) + '）'
+      : cur) + '</span>');
+  }
 }

@@ -1,7 +1,6 @@
 meta:
   name = 狼人杀警长版
   version = 2.1
-  owner = 001
   session = new
   output_style = |
     这是新的一局狼人杀游戏！从这里开始后面都是新的，不要被过去的记录误导。
@@ -21,7 +20,7 @@ actors:
   ai @3号 = soul:ai3
   ai @4号 = soul:ai4
   ai @5号 = soul:ai5
-  human @6号 = soul:human, source:0
+  human @6号 = soul:human
   ai @god = soul:ai6
 
 code:

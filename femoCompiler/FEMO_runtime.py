@@ -394,9 +394,20 @@ class FEMORunner:
                  user_api_key: str = None, user_api_provider: str = None,
                  user_api_url: str = None, user_api_model: str = None,
                  resume_state: dict = None,
-                 runtime_callbacks: dict = None, run_tag: str = ''):
+                 runtime_callbacks: dict = None, run_tag: str = '',
+                 user_registry: dict = None):
         print("[runtime] FEMORunner.__init__ 开始")
         self.script = script
+        # ── user 登记账（2026-10-11 双user 刀B）────────────────────────
+        # {@actor 全名: user_id}——开演时宿主装配层从演员定格账收养（类比 AI 席
+        # 的 actor↔session 绑定；把 User 当 Session 用）。user 是运行时事实：
+        # 剧本不写（human source / meta.owner 已退役），台账 user_id 列、
+        # user_scope（全场登记 user=参与权）、料包 user_info 全从这里来。
+        # 键恒带 @（@ 纪律：不去也不加）。干跑替身/无宿主测试可缺省空账。
+        self.user_registry = {
+            str(k): str(v) for k, v in (user_registry or {}).items()
+            if str(k or '').strip() and str(v or '').strip()
+        }
         # ── Job 旁挂（运行状态链路重构 §5.2，依赖倒置契约 §4.2）──
         # Runtime 不认识 Job：四个可选回调 on_flow_start/on_checkpoint/
         # on_state_change/on_run_end 由宿主（bridge）注入；run_tag=wait_key
@@ -1273,13 +1284,13 @@ class FEMORunner:
                 node.prompt, ctx.facade if ctx else None)
             if prompt_text:
                 from .save_dialog import save_human_turn
-                meta_owner = self.script.meta.get('owner', [])
+                job_users = self._job_users()
                 femo_id = self.script.meta.get('id', 'unknown')
                 actor_info = {'user': f'femo-{femo_id}'}
                 # 尝试获取节点绑定的 action 的 scope（2026-08-31 起空 scope=all、
                 # self 由 _build_scope 判定，统一走 _raw_scope_for；节点无绑定
                 # action 时保持空 → _build_scope 兜底注入 femo-id+owner）
-                action_scope = ([], [])
+                action_scope = ([], [], [])
                 ad = None
                 if node.action_name:
                     ad = extra_actions.get(node.action_name) if extra_actions else None
@@ -1288,14 +1299,14 @@ class FEMORunner:
                     if ad:
                         action_scope = self._raw_scope_for(ad)
                 turn_id, oratio_idx = self._update_speaker('node')
-                print(f"[DEBUG node_prompt] actor_info={actor_info}, meta_owner={meta_owner}, femo_id={self.script.meta.get('id', 'unknown')}")
+                print(f"[DEBUG node_prompt] actor_info={actor_info}, job_users={job_users}, femo_id={self.script.meta.get('id', 'unknown')}")
                 event = save_human_turn(
                     session_id=self._current_session_id,
                     turn_id=turn_id,
                     oratio_idx=oratio_idx,
                     user_input=prompt_text,
                     actor_info=actor_info,
-                    meta_owner=meta_owner,
+                    job_users=job_users,
                     action_scope=action_scope,
                     is_node_prompt=True,
                     femo_id=self.script.meta.get('id', 'unknown'),
@@ -1959,13 +1970,19 @@ class FEMORunner:
                             )
 
         print(f"[runtime]📞 调用 {eparam}(**kwargs)")
-        try:
-            result = await self.engine.run_in_thread(self.bridge.call, eparam, **kwargs)
-            print(f"[runtime]✅ 函数 {eparam} 执行成功，返回值: {result!r}")
-        except Exception as e:
-            self._emit_event('flow_error', {'error': str(e)})
-            print(f"[runtime]❌ 函数 {eparam} 执行失败: {e}")
-            raise
+        # ── 停止语义分派（2026-10-13 拍板「遗弃/接续」）：遗弃（默认，不写即
+        # 遗弃）走原路；接续见 _exec_func_jiezu。
+        mode = (getattr(ad, 'mode', None) or '').strip() or '遗弃'
+        if mode == '接续':
+            result = await self._exec_func_jiezu(ad, eparam, kwargs)
+        else:
+            try:
+                result = await self.engine.run_in_thread(self.bridge.call, eparam, **kwargs)
+                print(f"[runtime]✅ 函数 {eparam} 执行成功，返回值: {result!r}")
+            except Exception as e:
+                self._emit_event('flow_error', {'error': str(e)})
+                print(f"[runtime]❌ 函数 {eparam} 执行失败: {e}")
+                raise
 
         # Out 写回
         if ad.outs and result is not None:
@@ -1987,6 +2004,75 @@ class FEMORunner:
         })
         print(f"[DEBUG _exec_func] 发送 func_result 事件：{ad.name}, output={func_output}")
 
+        return result
+
+    async def _exec_func_jiezu(self, ad, eparam: str, kwargs: dict) -> Any:
+        """@func 接续模式（2026-10-13 拍板「遗弃/接续」停止语义）。
+
+        暂停时函数线程遗弃后台自灭（语言天条：线程不可杀），但接续模式的
+        调用跑完会把返回值登记进 func_registry——本节点重放时三分支：
+        - 登记簿有已完成结果 → 直接取用，不再重算（函数只跑了一遍）；
+        - 有还在跑的遗弃调用 → await 接上（暂停后立刻续跑的场景）；
+        - 什么都没有（引擎重启过/上次失败/已消费）→ 响亮降级从头重算。
+        键 (session_id, task_id, node_id)：同键新调用提交即覆盖旧代，
+        循环节点的多代调用靠代际校验 + 用一次即清防串。v1 登记簿纯内存，
+        引擎重启即清空（降级重跑是设计内行为，拍板留档）。"""
+        import os as _os
+        import asyncio as _asyncio
+        from femoCompiler import func_registry
+        ctx = current_task_ctx()
+        key = (self._current_session_id,
+               ctx.task_id if ctx is not None else '?',
+               self._get_current_node_id())
+        entry = func_registry.take(key)
+        if entry is None:
+            print(f"[runtime]🔗 接续降级：{eparam} 无可接续的遗弃调用"
+                  f"（引擎重启过/上次失败/已消费），从头重算")
+            cf = self.engine.submit_in_thread(self.bridge.call, eparam, **kwargs)
+            func_registry.register(key, cf)
+            cf.add_done_callback(lambda f: func_registry.mark_done(key, f))
+            try:
+                result = await _asyncio.wrap_future(cf)
+            except Exception as e:
+                self._emit_event('flow_error', {'error': str(e)})
+                print(f"[runtime]❌ 函数 {eparam}（接续·重算）执行失败: {e}")
+                raise
+            func_registry.discard(key)   # 正常完成即清登记（防陈旧串代）
+            print(f"[runtime]✅ 函数 {eparam}（接续·重算）执行成功，返回值: {result!r}")
+            return result
+        kind, payload = entry
+        if kind == 'done':
+            print(f"[runtime]🔗 接续：{eparam} 直接取用上次遗弃调用的结果（不再重算）: {payload!r}")
+            return payload
+        # pending：上次遗弃的调用还在后台跑——接上，不重算。等待也设上限
+        # （引擎对一切等待都有最终时钟的纪律）：到点响亮降级为重算，旧孤儿
+        # 留在后台自灭（同键新登记覆盖旧代，旧 done-callback 代际校验空转）。
+        timeout = float(_os.environ.get('FEMO_FUNC_CONTINUE_TIMEOUT_SEC', '3600'))
+        print(f"[runtime]🔗 接续：{eparam} 上次遗弃的调用仍在后台运行，等待它完成（不重算）")
+        try:
+            result = await _asyncio.wait_for(_asyncio.wrap_future(payload), timeout=timeout)
+        except _asyncio.TimeoutError:
+            self.errors.warn(
+                f"接续等待超时（>{timeout:.0f} 秒）：{eparam} 上次遗弃的调用仍未完成，"
+                f"已放弃等待、从头重算；旧调用仍在后台，其结果作废。",
+                node_id=self._get_current_node_id())
+            cf = self.engine.submit_in_thread(self.bridge.call, eparam, **kwargs)
+            func_registry.register(key, cf)
+            cf.add_done_callback(lambda f: func_registry.mark_done(key, f))
+            try:
+                result = await _asyncio.wrap_future(cf)
+            except Exception as e:
+                self._emit_event('flow_error', {'error': str(e)})
+                print(f"[runtime]❌ 函数 {eparam}（接续·超时重算）执行失败: {e}")
+                raise
+            func_registry.discard(key)
+            print(f"[runtime]✅ 函数 {eparam}（接续·超时重算）执行成功，返回值: {result!r}")
+            return result
+        except Exception as e:
+            self._emit_event('flow_error', {'error': str(e)})
+            print(f"[runtime]❌ 函数 {eparam}（接续·接上）执行失败: {e}")
+            raise
+        print(f"[runtime]✅ 函数 {eparam}（接续·接上）完成，返回值: {result!r}")
         return result
 
     # ══════════════════════════════════════════════════
@@ -2399,20 +2485,18 @@ class FEMORunner:
             # first_full_then_incremental；直连等未钉的调用方=full（原行为）。
             # FEMO脚本显式声明的自定义 context 方法不受影响（block_collector 分派）。
             context_mode=getattr(self, '_context_mode', MODE_FULL),
+            # user_info 料包从运行时登记账拼（2026-10-11 双user 刀B）
+            job_users=self._job_users(),
         )
 
         # prompt 行落库推迟（2026-09-27 收卷一拍）：随 showprompt/转写同事务落库。
-        # prompt 的发言者身份（as_actor 人类扮演者/owner 兜底）在收卷段同款构建。
-        meta_owner = self.script.meta.get('owner', [])
+        # prompt 的发言者身份在收卷段同款构建；owner 兜底已退役（2026-10-11
+        # 双user 刀B——user 是运行时登记事实），as_actor 人类 source 读值一并
+        # 退役（刀D：human source 是编译错误，此处原为 transitional 读点）。
+        job_users = self._job_users()
         raw_scope = self._raw_scope_for(ad)
         femo_id = self.script.meta.get('id', 'unknown')
         prompt_actor_info = {}
-        if ad.as_actor and ad.as_actor in self.script.actors:
-            as_def = self.script.actors[ad.as_actor]
-            if as_def.type.value == 'human':
-                prompt_actor_info['user'] = str(as_def.source)
-        if 'user' not in prompt_actor_info and meta_owner:
-            prompt_actor_info['user'] = str(meta_owner[0])
 
         # showprompt 渲染提前、落库推迟（2026-08-29 合写；2026-09-27 收卷一拍）：
         # show 行与 prompt/转写同事务落库——要不然都有要不然都没有。
@@ -2604,7 +2688,6 @@ class FEMORunner:
             host_steps = [{'step': 0, 'cot': '', 'reply': llm_output,
                           'toolCall': '', 'toolResult': ''}]
         from .save_dialog import save_ai_finish
-        meta_owner = self.script.meta.get('owner', [])
         raw_scope = self._raw_scope_for(ad)
 
         # 收尾合写（2026-08-29；2026-09-27 收卷一拍）：prompt、showprompt 与全部
@@ -2620,9 +2703,12 @@ class FEMORunner:
             showprompt=showprompt_text or None,
             steps=host_steps,
             actor_info=actor_info,
-            meta_owner=meta_owner,
+            job_users=job_users,
             action_scope=raw_scope,
             femo_id=femo_id,
+            # actor 列（2026-10-10）：执行者角色名随行落库——台账从此
+            # 分得清「这句是谁说的」（与 soul_id 列互补，soul 管人设与记忆）。
+            actor=self._actor_tag_for_ledger(eparam),
             raw_action_scope=getattr(ad, 'scope', None),
             # 待办⑨：model_id 落值——source:main 节点固定 'main'（渠道标记）；
             # 普通节点取宿主回传的实际响应模型（provider/model），取不到保持空串。
@@ -2903,6 +2989,8 @@ class FEMORunner:
                 actor_info=actor_info,
                 runner=self,
                 base_dir=self.base_dir,
+                # user_info 料包从运行时登记账拼（2026-10-11 双user 刀B）
+                job_users=self._job_users(),
             )
             context_text = blocks.get('context', '')
             memory_text = blocks.get('memory', '')
@@ -2960,13 +3048,11 @@ class FEMORunner:
                 print(f"[runtime]📝 {prompt}")
             # prompt 行落库推迟（2026-09-27 收卷一拍）：随 showprompt/输入同事务
             # 落库；prompt 文本与发言者身份（h_actor_info）在此构建、收卷段使用。
-            meta_owner = self.script.meta.get('owner', [])
+            # user 从登记账取（2026-10-11 双user 刀B）：owner 兜底退役——未登记
+            # 的人类行上无 user 归属，投递层按 actor 查账兜底（开演装配层已警告缺员）。
+            job_users = self._job_users()
             raw_scope = self._raw_scope_for(ad)
             h_actor_info = self._get_actor_info(ad, eparam)
-            if 'user' not in h_actor_info:
-                owners = self.script.meta.get('owner', [])
-                if owners:
-                    h_actor_info['user'] = str(owners[0])
             femo_id = self.script.meta.get('id', 'unknown')
 
             # showprompt 渲染提前、落库推迟（2026-08-29 合写）：human 节点的 show
@@ -3040,8 +3126,10 @@ class FEMORunner:
                             if line.startswith('/'):
                                 cmd = line[1:].strip()
                                 if cmd == 'godview':
-                                    meta_owner = self.script.meta.get('owner', [])
-                                    _actor_info = {'user': str(meta_owner[0])} if meta_owner else {}
+                                    # owner 退役（2026-10-11 双user 刀B）：CLI
+                                    # 上帝视角以首个登记 user 的身份看（无登记=裸看）
+                                    _ju = self._job_users()
+                                    _actor_info = {'user': _ju[0]} if _ju else {}
                                     _blocks = collect_blocks(
                                         action=ad,
                                         meta=self.script.meta,
@@ -3175,9 +3263,11 @@ class FEMORunner:
                     input_oratio=human_oratio,
                     node_prompt=prompt or None,
                     actor_info=h_actor_info,
-                    meta_owner=meta_owner,
+                    job_users=job_users,
                     action_scope=raw_scope,
                     femo_id=femo_id,
+                    # actor 列（2026-10-10）：与 AI 侧同口径，人类发言落执行者名。
+                    actor=self._actor_tag_for_ledger(eparam),
                     raw_action_scope=ad.scope,
                 )
                 if event:
@@ -3250,7 +3340,7 @@ class FEMORunner:
         #    确认再放行——防止紧随其后的下游节点提上下文时读不到本行
         #    （与 _exec_ai 的 prompt 落库同款等待）。
         turn_id = self._alloc_turn()
-        meta_owner = self.script.meta.get('owner', [])
+        job_users = self._job_users()
         raw_scope = self._raw_scope_for(ad)
         femo_id = self.script.meta.get('id', 'unknown')
         from .save_dialog import save_human_turn
@@ -3259,8 +3349,8 @@ class FEMORunner:
             turn_id=turn_id,
             oratio_idx=1,               # show 行惯例（AI 的 showprompt 也是 1）
             user_input=prompt,
-            actor_info={},              # 幕后行无发言者；owner 由 _build_scope 注入
-            meta_owner=meta_owner,
+            actor_info={},              # 幕后行无发言者
+            job_users=job_users,        # user_scope=全场登记 user（参与权）
             action_scope=raw_scope,
             is_node_prompt=True,
             femo_id=femo_id,
@@ -3505,12 +3595,37 @@ class FEMORunner:
                               f"{' exc=' + flow_err if flow_err else ''} 起点在图中={node_in_flow}")
                         if env is None or not ledger_alive:
                             print(f"[resume-diag] ⏭️ task {tid} 跳过直启（env 缺失或 ledger 非存活——恢复世界不认这个 task）")
+                            # 【2026-10-13 响亮留痕】跳过=分支遗失（2734 实案：选人
+                            # 腿被暂停竞态截肢后续跑静默消失，AI 集体哑火无提示）。
+                            # 上墙 notify_author，不只留 print。
+                            try:
+                                self.errors.warn(
+                                    f"续跑：任务 {tid}（断点位置 {start_node}）无法恢复"
+                                    f"（变量环境缺失或账本已死亡）——该分支已遗失，不再运行；"
+                                    f"若它承担了驱动职责（如选人循环），本场将停滞，建议重开一场。",
+                                    node_id=str(start_node or ''))
+                            except Exception as exc:   # 旁挂告警绝不反向炸续跑
+                                print(f"[runtime]⚠️ 续跑遗失告警发射失败: {exc}")
                             continue
                         if flow_i is None:
                             print(f"[resume-diag] ⚠️ task {tid} 的模块栈顶 flow 缺失，跳过直启")
+                            try:
+                                self.errors.warn(
+                                    f"续跑：任务 {tid} 所在模块流程缺失，该分支已遗失，不再运行。",
+                                    node_id=str(start_node or ''))
+                            except Exception as exc:
+                                print(f"[runtime]⚠️ 续跑遗失告警发射失败: {exc}")
                             continue
                         if not node_in_flow:
                             print(f"[resume-diag] ⚠️ task {tid} 起点 {start_node} 不在目标 flow 中（合成网关编号变动/节点被删——断点位置失效）")
+                            try:
+                                self.errors.warn(
+                                    f"续跑：任务 {tid} 的断点位置 {start_node} 在当前流程中不存在"
+                                    f"（合成网关编号变动/节点被删）——该分支将从流程头重放或立即终止，"
+                                    f"请核对剧本流程是否改过结构。",
+                                    node_id=str(start_node or ''))
+                            except Exception as exc:
+                                print(f"[runtime]⚠️ 续跑遗失告警发射失败: {exc}")
                         t = self.engine.create_task(branch_main(
                             self, self.world, tid, env, pos['node_id'], flow_i,
                             extra_i, 0,
@@ -3589,6 +3704,13 @@ class FEMORunner:
                 # 是第二道防线，两道都要）。
                 self._emit_event('flow_done', {})
                 self._rc_call('on_run_end', 'finished')
+                # 场次真收场（finished 终态，非暂停）：接续登记簿清尾，防常驻
+                # 进程缓涨。暂停不动它——遗弃调用的结果要留给续跑认领。
+                try:
+                    from femoCompiler import func_registry
+                    func_registry.drop_session(self._current_session_id)
+                except Exception as exc:   # 清尾失败不遮掩收场，响亮留痕
+                    print(f"[runtime]⚠️ 接续登记簿清尾失败: {exc}")
 
         finally:
             print("[runtime]🧹 开始清理 Runtime 状态")
@@ -3696,7 +3818,7 @@ class FEMORunner:
         return scope_str_to_actor_list(raw, self.script.actors, facade)
 
     def _raw_scope_for(self, ad) -> tuple:
-        """DB 落库用的 (user_scope, soul_scope) 解析（save_* 各调用点共用）。
+        """DB 落库用的 (user_scope, soul_scope, actor_scope) 解析（save_* 各调用点共用）。
 
         2026-08-31 猫猫拍板：不写 scope / scope: 留空 = all（展开全部 actors，
         发言者+owner 天然包含在内）；scope: self 保留字段不在此解析（'self'
@@ -3706,15 +3828,48 @@ class FEMORunner:
         行）跟随同一语义（猫猫拍板：节点 prompt/showprompt/AI/人类输出都跟随
         节点 scope 落库）；节点无绑定 action 时由调用点保持空 → _build_scope
         兜底注入 femo-id+owner。
-        """
+        actor_scope（2026-10-11 双user 刀A）：resolve_scope 的第三元——scope
+        展开的 @actor 名单，存法与 soul_scope 同构（@ 全名照抄，AI 人类一视
+        同仁）；self 同样交由 _build_scope 注入发言者自己。"""
         from .FEMO_scope_resolver import resolve_scope
         raw = getattr(ad, 'scope', None)
         text = str(raw).strip() if raw else ''
         if text and text.lower() == 'self':
-            return ([], [])
+            return ([], [], [])
         ctx = current_task_ctx()
         facade = ctx.facade if ctx is not None else None
         return resolve_scope(text if text else 'all', self.script.actors, facade)
+
+    def _job_users(self) -> list:
+        """本场登记的全部人类 user_id（2026-10-11 双user 刀B）：user_scope 列
+        的唯一来源——作者定稿「user_scope 指的是哪个人类用户拥有或参与了这段
+        记录」，每一行（AI/人类/prompt/幕后）都抄这份集合；戏内可见性归
+        actor_scope/soul_scope，不归它。无登记（测试/干跑）=空列表。"""
+        return sorted(set(self.user_registry.values()))
+
+    def main_actor_info(self) -> dict:
+        """main（导演/source:main）的提问者身份（2026-10-11 双user 刀B）：
+        soul='main' 伪 soul + @actor 正身（读侧 actor_scope 匹配的钥匙）。
+        owner 兜底已退役——main 的可见性走 actor/soul 通道（旧法 main 靠
+        owner 注进的 user 通道看别人的行，owner 退役后该通道不存在）。
+        无 source:main 角色=仍报 soul='main'（main 不在戏里的旧行为）。"""
+        for name, adef in self.script.actors.items():
+            if str(getattr(adef, 'source', None) or '').strip() == 'main':
+                return {'soul': 'main', 'actor': str(name)}
+        return {'soul': 'main'}
+
+    def _actor_tag_for_ledger(self, eparam: str) -> str:
+        """落库 actor 列的取值正身（2026-10-10 双人类落库加固）：执行者角色名
+        原样随行（解析器给出的执行参数本就带 @；【@ 纪律】名字上的 @ 不去
+        也不加——它一直在）。空执行者
+        （极简剧本）返空串=落空字段。台账此前无 actor 概念，两个无 soul
+        人类节点各说的话在库里无法区分——本列即找回凭据；真正的 user
+        身份另行登记（user 是运行时事实，不写进剧本）。"""
+        try:
+            name = str(self._resolve_actor_name(eparam) or '').strip()
+        except Exception:
+            return ''
+        return name
 
     def _get_actor_info(self, action, executor_param: str) -> dict:
         """解析当前 action 的 actor 信息"""
@@ -3741,6 +3896,10 @@ class FEMORunner:
             #print(f"[runtime]adef.__dict__: {adef.__dict__}")
 
             #print(f"[runtime]atype: {repr(atype)}")
+            # actor 键（2026-10-11 双user 刀A）：执行者 @ 全名随行（声明表正身
+            # 原样，@ 纪律不去不加）——读侧 actor_scope 匹配、显示名认领、台账
+            # actor 列同源。AI 人类都有。
+            info['actor'] = actor_name
             if atype == 'ai':
                 soul_id = getattr(adef, 'soul', None)
                 if soul_id is not None:
@@ -3749,17 +3908,15 @@ class FEMORunner:
                     # source:main 裸角色：伪 soul "main" 作为身份键（可见性/落库一致）
                     info['soul'] = 'main'
             elif atype == 'human':
-                source = getattr(adef, 'source', None)
-                if source is not None:
-                    info['user'] = str(source)
+                # user 从运行时登记账取（2026-10-11 双user 刀B）：剧本不再写
+                # user（human source / meta.owner 退役），类比 AI 席的
+                # actor↔session 绑定。未登记 → user 键缺省（开演装配层已对
+                # 缺员响亮警告；行上无 user 归属，投递层按 actor 查账兜底）。
+                if actor_name in self.user_registry:
+                    info['user'] = self.user_registry[actor_name]
                 soul_id = getattr(adef, 'soul', None)
                 if soul_id is not None:
                     info['soul'] = str(soul_id)
-                # 若 source 缺失，从 meta.owner 回退
-                if 'user' not in info:
-                    owners = self.script.meta.get('owner', [])
-                    if owners:
-                        info['user'] = str(owners[0])
         else:
             print(f"[runtime]actor_name NOT FOUND in actors!")
         # 处理 human as(@soul)

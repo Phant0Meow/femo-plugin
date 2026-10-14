@@ -22,6 +22,10 @@ _job_host/engine_mode）、出站轮询 all_hosts（常驻引擎一座养全场�
   · 本进程自己探 hub.json：活（另一座已在）→ 大声留痕、自退——一座数据根
     只养一座，竞态孪生自裁；死/无 → 装配 hub、写账（pid=本进程）、常驻。
   · 杀掉本进程 → 下一座桥的客户端惰性探活失败 → 代拉新的（接管语义）。
+  · 出生清场（2026-10-12 拍板「先杀 8790，再拉」）：动手落座前先清本家口
+    占客——聋尸/异根一律处决，同根活口让贤自退不杀；只认账上 pid 指认的
+    占客，无账可循响亮收手。默认武装（FEMO_DAEMON_BIRTH_CLEAR_ARM=0 关；
+    测试沙盒出生=环境带 FEMO_DATA_DIR 时自动歇手，绝不碰生产口）。
 
 日志镜窗（2026-09-27 三版）：被代拉出生的进程没有窗、输出全进日志——引擎在
 桌面上没了脸。一版 AllocConsole 被 Win11「默认终端=Windows Terminal」委派
@@ -38,8 +42,10 @@ _ConsoleGate 管——setting.json 里各宿主的愿望 ∩ 门铃簿在线，�
 
 闲时散场（2026-09-27 二次拍板，取代「闲时不散场」旧拍板）：点名看门铃簿
 （四家宿主直连客户端每 10s 心跳一次，自取户报空门牌）。心跳簿全空、持续
-满宽限期（缺省 1 分钟，FEMO_DAEMON_IDLE_GRACE_SEC 可调；2026-09-30 用户拍板
-由 5 分钟收紧——代拉重生是秒级事，宽限没必要陪长）→ 有活 runner 先
+满宽限期（缺省 5 分钟，FEMO_DAEMON_IDLE_GRACE_SEC 可调；2026-09-30 用户拍板
+由 5 分钟收紧到 1 分钟——代拉重生是秒级事，宽限没必要陪长；2026-10-12 用户
+拍板改回 5 分钟——投影中心观演不算宿主心跳，1 分钟宽限当着观众面把在跑的
+场挂起散场，一天实案两轮）→ 有活 runner 先
 诚实挂起（断点与信柜原样留盘，回来续跑即收养在柜信）→ 引擎干净退场。
 running 但宿主全离线的场不陪死等——信寄出去没人取，挂起把等待收口；
 挂起档在场不影响退场。测试缝：FEMO_DAEMON_WATCHDOG_PERIOD_SEC（点名周期）。
@@ -74,9 +80,12 @@ class _DoorbellRegistry:
     """门铃注册表（第2步增量C）：壳代登记本宿主的推送口——投递员搬进常驻
     引擎后不认识各宿主的门（FEMO_PUSH_PORT 只在壳的环境里，清单§五复审缺口③）。
     TTL 心跳：壳启动登记+每 10s 续期；过期=门没了，信留柜自取（清单§五：
-    没门铃的目标留柜自取，zcode 语义不变）。"""
+    没门铃的目标留柜自取，zcode 语义不变）。
+    TTL 缺省 30s，FEMO_DAEMON_DOORBELL_TTL_SEC 可调（生产勿动；测试缝——
+    同 FEMO_DAEMON_IDLE_GRACE_SEC / FEMO_DAEMON_TWIN_SETTLE_SEC 的用法，
+    测试把 30s 死等压到秒级）。"""
 
-    TTL_SEC = 30.0
+    TTL_SEC = float(os.environ.get('FEMO_DAEMON_DOORBELL_TTL_SEC') or 30)
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -133,7 +142,9 @@ class _EngineEventChannel:
 
     RING_CAP = 400
     EPHEMERAL = frozenset({'femo_stream', 'ai_token', 'step'})
-    HEARTBEAT_SEC = 15.0
+    # 心跳间隔缺省 15s，FEMO_DAEMON_SSE_HEARTBEAT_SEC 可调（生产勿动；测试缝，
+    # 用法同门铃 TTL——测试不必等满一拍 15s 才见到 ping 帧）。
+    HEARTBEAT_SEC = float(os.environ.get('FEMO_DAEMON_SSE_HEARTBEAT_SEC') or 15)
 
     def __init__(self, job_hosts_of):
         self._lock = threading.Lock()
@@ -276,6 +287,161 @@ def _pid_alive(pid):
         return True                                 # 探不动：当活，交给宽限
 
 
+def _port_taken(port, timeout=0.4):
+    """本家口还有没有人听（connect 探；探不通=没人听）。TIME_WAIT 类残留
+    connect 不进来，天然不算——真服务的 allow_reuse_address 本来就绑得住。"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex(('127.0.0.1', int(port))) == 0
+    finally:
+        s.close()
+
+
+def _kill_pid(pid):
+    """处决账上指认的占客：Win32 TerminateProcess 外科手术先行，败则
+    taskkill /T /F 响亮兜底（连镜像窗子进程一起收）。自杀禁令：本进程
+    的 pid 绝不处决。返回 True=已下令（真退场由排水拍确认，不在此等）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name != 'nt':
+        try:
+            import signal
+            os.kill(pid, signal.SIGKILL)
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes as ct
+        k32 = ct.WinDLL('kernel32', use_last_error=True)
+        k32.OpenProcess.restype = ct.c_void_p
+        k32.OpenProcess.argtypes = [ct.c_uint32, ct.c_int, ct.c_uint32]
+        h = k32.OpenProcess(0x0001, False, pid)      # PROCESS_TERMINATE
+        if h:
+            ok = bool(k32.TerminateProcess(ct.c_void_p(h), 1))
+            k32.CloseHandle(ct.c_void_p(h))
+            if ok:
+                return True
+    except Exception:
+        pass
+    try:
+        import subprocess as sp
+        r = sp.run(['taskkill', '/PID', str(pid), '/T', '/F'],
+                   capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _clear_home_port(port, data_dir, settle_sec=None):
+    """出生清场（2026-10-12 拍板，用户原话「先杀 8790……不管 8790 有没有东西
+    杀了再说」）：新生儿动手落座前先清本家口占客，杜绝「垂死前任握着门 →
+    新生儿让口漂移 → 漂了就回不去」的整条事故链（同日实案 8790→8791→8792
+    定格，手机断联半日）。宿主端零改动——清场是引擎出生仪式的一部分。
+
+    返回 True=可继续落座；False=本家口是同根活口，本进程让贤自退（与
+    「先到开庙」同款让贤语义，归口一致）。
+
+    处决目标的铁纪律：**只认 hub.json 账上 pid 指认的占客**——账上没有
+    这个口（或 pid 缺损/是自己）就响亮留痕、绝不盲杀未知进程（端口背后
+    万一是用户别的东西，刀不能出鞘；让路漂移兜底仍在）。裁决表：
+      · 空口 → 通过（出生快路，不留痕）；
+      · 同根活口（/health 的 data=本数据根）→ 让贤自退不杀——杀同根=杀
+        自家人，一座数据根只养一座归收口闸管；
+      · 异根活口（真·第二座引擎）→ 处决（拍板正主）；
+      · 聋占客（收得 connect 不应答 /health）：等孪生宽限（同
+        FEMO_DAEMON_TWIN_SETTLE_SEC，缺省 30s——在任引擎冷启动答 /health
+        要 4~8s+，别把冷启动当聋子杀）；宽限内上线 → 回到活/根裁决；
+        等不活 → 按聋尸处决（15:09 实案正主：聋前任握着门不放，新生儿
+        等满宽限让口漂移，从此回不去本家口）；
+      · 处决后排水拍（connect 探到没人听为止，至多 10s），期间冒出的
+        同根活口照让；排不干也让路——出生绝不卡死在这里（resolve_port
+        的漂移兜底仍在）。
+
+    武装闸：缺省武装；FEMO_DAEMON_BIRTH_CLEAR_ARM=0 显式缴械；测试沙盒
+    出生（环境带 FEMO_DATA_DIR——conftest 与各 smoke 的隔离惯例）自动
+    歇手——沙盒 newborn 对着生产口永远只让不杀，要测清场本体就在测试里
+    显式 ARM=1。"""
+    if settle_sec is None:
+        settle_sec = float(os.environ.get('FEMO_DAEMON_TWIN_SETTLE_SEC') or 30)
+    if os.environ.get('FEMO_DAEMON_BIRTH_CLEAR_ARM', '') == '0':
+        sys.stderr.write('femo_daemon: 出生清场缴械（FEMO_DAEMON_BIRTH_CLEAR_ARM=0）'
+                         '——本家口 %s 不清不杀。\n' % port)
+        return True
+    if os.environ.get('FEMO_DATA_DIR') and os.environ.get('FEMO_DAEMON_BIRTH_CLEAR_ARM') != '1':
+        sys.stderr.write('femo_daemon: 沙盒出生（FEMO_DATA_DIR 在册）——出生'
+                         '清场歇手，本家口 %s 不清不杀。\n' % port)
+        return True
+    if not _port_taken(port):
+        return True                                  # 空口：出生快路
+    ledger = _read_addr(data_dir) or {}
+    holder_pid = None
+    try:
+        if int(ledger.get('port') or 0) == int(port):
+            holder_pid = ledger.get('pid')
+    except (TypeError, ValueError):
+        holder_pid = None
+
+    def _alive_then_root():
+        """先活后根：返回 (活?, 同根?)。不活时同根必假。"""
+        if not _probe({'port': port}):
+            return False, False
+        return True, bool(_probe({'port': port}, data_dir=data_dir))
+
+    def _execute(kind):
+        sys.stderr.write('femo_daemon: 出生清场——本家口 %s 占客（%s，pid=%s）'
+                         '处决令下。\n' % (port, kind,
+                                           holder_pid if holder_pid else '账上无 pid'))
+        if not holder_pid:
+            sys.stderr.write('femo_daemon: 账上没有本家口的 pid——刀不出鞘，'
+                             '绝不盲杀未知进程；让路兜底仍在。\n')
+            return
+        _kill_pid(holder_pid)
+
+    def _spare(why):
+        sys.stderr.write('femo_daemon: 本家口 %s 是同根活口（%s）——让贤自退，'
+                         '一座数据根只养一座。\n' % (port, why))
+
+    alive, same_root = _alive_then_root()
+    if alive and same_root:
+        _spare('/health 应答同根')
+        return False
+    if alive:
+        _execute('异根活口')                        # 拍板正主：真·第二座
+    else:
+        deadline = time.monotonic() + max(0.0, settle_sec)
+        executed = False
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            alive, same_root = _alive_then_root()
+            if alive and same_root:
+                _spare('宽限内应答同根')
+                return False
+            if alive:
+                _execute('宽限内应答异根')
+                executed = True
+                break
+        if not executed:
+            _execute('聋占客（宽限 %ds 不应答）' % int(settle_sec))
+    # 排水拍：等监听套接字真松手（至多 10s）；期间冒出的同根活口照让
+    deadline = time.monotonic() + 10
+    while _port_taken(port) and time.monotonic() < deadline:
+        alive, same_root = _alive_then_root()
+        if alive and same_root:
+            _spare('排水期应答同根')
+            return False
+        time.sleep(0.5)
+    if _port_taken(port):
+        sys.stderr.write('femo_daemon: 本家口 %s 清后仍被占——让路漂移，'
+                         '出生不卡死在这里。\n' % port)
+    return True
+
+
 def _claim_ledger(data_dir, port, settle_sec=None):
     """绑定后收口（2026-09-28 镜窗成群事故）：一座数据根只养一座 hub 的裁决闸。
 
@@ -288,10 +454,12 @@ def _claim_ledger(data_dir, port, settle_sec=None):
       · 探不活且账主已死 → 死址占账，抢写回自己再复核（最多两抢——抢不动
         说明有活人在写账，让贤）；
       · 账上是自己 → 睡一拍复核没被同时抢账的孪生覆写，没被就持账开张。
-    宽限缺省 10s（FEMO_DAEMON_TWIN_SETTLE_SEC 可调），只对「活着却不应答」
+    宽限缺省 30s（FEMO_DAEMON_TWIN_SETTLE_SEC 可调；2026-10-12 由 10s 加长——
+    在任引擎冷启动答 /health 要 4~8s 甚至更久，10s 窗口让新生儿漂去 8791 孪生
+    互踩，用户拍板「把孪生窗口搞长一点」），只对「活着却不应答」
     的账主生效——真死址秒抢，不耗宽限。"""
     if settle_sec is None:
-        settle_sec = float(os.environ.get('FEMO_DAEMON_TWIN_SETTLE_SEC') or 10)
+        settle_sec = float(os.environ.get('FEMO_DAEMON_TWIN_SETTLE_SEC') or 30)
     deadline = time.monotonic() + settle_sec
     grabs = 0
     while True:
@@ -598,6 +766,143 @@ def _resolve_femo_root():
             or os.path.dirname(FEMO2HOST))
 
 
+_TK_PYTHON_CACHE = {}
+_MISSING = object()
+
+
+def _find_tk_python():
+    """找一个能 `import tkinter` 的 Python（mac 镜窗用）。优先级：FEMO_MIRROR_PYTHON
+    显式指定 > 当前解释器(sys.executable) > /usr/bin/python3 > PATH 里的 python3/python。
+    结果缓存（同一进程只探一次）。找不到返回 None（镜窗弃，引擎照常）。
+    【实案】homebrew python 常不带 tk（需另装 python-tk），系统 /usr/bin/python3
+    自带 tk——必须逐个探，不能想当然用引擎自己的解释器。"""
+    cached = _TK_PYTHON_CACHE.get('py', _MISSING)
+    if cached is not _MISSING:
+        return cached
+    import subprocess
+    cands = []
+    env_py = os.environ.get('FEMO_MIRROR_PYTHON')
+    if env_py:
+        cands.append(env_py)
+    cands += [sys.executable, '/usr/bin/python3', 'python3', 'python']
+    found = None
+    for c in cands:
+        if not c:
+            continue
+        try:
+            r = subprocess.run([c, '-c', 'import tkinter'],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=8)
+            if r.returncode == 0:
+                found = c
+                break
+        except Exception:
+            pass
+    _TK_PYTHON_CACHE['py'] = found
+    return found
+
+
+class _LogMirrorWindowMac:
+    """mac 版日志镜窗（2026-10-10 补齐）：tkinter 子进程（mirror_window.py）。
+    背景：原 JXA/osascript 驱 AppKit 造窗的路在 macOS 26 上不再渲染（CGWindowList
+    实测 bounds=0x0、不进 onscreen 列表；同机 Swift/tkinter 窗口正常），改用 Python
+    标准库 tkinter——与引擎同语言、零第三方依赖；解释器用 _find_tk_python 逐个探
+    （homebrew python 常无 tk，系统 python3 自带）。契约与 Win32 版逐条对齐：
+      · 200ms 跟日志、单次灌入上限、截头防胀（子进程内实现）；
+      · 显隐走 ctl 控制文件（daemon 写 'show'/'hide'，子进程每拍读并应用；
+        程序隐藏绝不等于关窗）；
+      · 用户点红 X：子进程在 ctl 写 'closed' 后自退，守视线程据此 os._exit(0)
+        （与 Win32 WM_DESTROY → os._exit 同一语义：关窗=杀引擎）；
+      · 心跳：daemon 守视线程每秒往 .beat 追加一字节；子进程每拍比长度，超
+        HEARTBEAT_MAX_TICKS 拍没变就自退——引擎死了孤儿窗不残留。生命周期反
+        过来的 Win32 版是进程内线程（同生共死天然成立），子进程版必须自己补。
+    窗是脸不是命：子进程起不来/中途死了只响亮留痕，引擎照常站岗。"""
+
+    HEARTBEAT_SEC = 1.0
+
+    def __init__(self, log_path):
+        import tempfile
+        self._log_path = log_path
+        d = os.path.join(tempfile.gettempdir(), 'femo-mirror-%d' % os.getpid())
+        os.makedirs(d, exist_ok=True)
+        self._ctl = os.path.join(d, 'mirror.ctl')
+        self._beat = self._ctl + '.beat'    # 心跳独立文件：.ctl 只装命令，不承担心跳
+        with open(self._ctl, 'w', encoding='utf-8') as f:
+            # 出生即亮：闸只在「愿望∩在线」成立时才创建本窗，出生即应可见——
+            # 与 Win 版 _LogMirrorWindow 出生即亮（ShowWindow）的隐含契约对齐。
+            # 若下拍愿望翻转，闸会 set_shown(False) 收起。
+            # 【实锤】曾写 'hide'（出生先藏）→ 闸创建后只置 _shown=True、不再发
+            # 显示指令 → 窗永远藏着（且 is_showing 报 _shown 与真实可见性脱钩）。
+            f.write('show')
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mirror_window.py')
+        py = _find_tk_python()
+        self._proc = None
+        if py:
+            env = dict(os.environ)
+            env['FEMO_MIRROR_LOG'] = log_path
+            env['FEMO_MIRROR_CTL'] = self._ctl
+            env['FEMO_MIRROR_PID'] = str(os.getpid())
+            import subprocess
+            self._proc = subprocess.Popen(
+                [py, script],
+                env=env, cwd=os.path.dirname(script),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)         # 引擎若退场，孤儿窗靠心跳自退
+        else:
+            sys.stderr.write('femo_daemon: mac 镜窗——找不到带 tkinter 的 Python '
+                             '(FEMO_MIRROR_PYTHON / 引擎解释器 / /usr/bin/python3 皆无 tk)，'
+                             '镜窗弃（引擎照常）。\n')
+        self._stop = threading.Event()
+        self._close_test_done = False       # close-test 只转发一次
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def is_alive(self):
+        return bool(self._proc and self._proc.poll() is None)
+
+    def set_shown(self, shown):
+        try:
+            with open(self._ctl, 'w', encoding='utf-8') as f:
+                f.write('show' if shown else 'hide')
+        except OSError as exc:
+            sys.stderr.write('femo_daemon: 镜窗显隐写 ctl 失败（%s）\n' % exc)
+
+    def _watch(self):
+        """守视线程：每秒往 .beat 追加一字节当心跳（子进程据此判孤儿）；读 ctl 命令。
+        子进程写 'closed'（真人点红 X）→ os._exit(0)（关窗=杀引擎）；'close-test'
+        → 转发给镜窗（E2E 端口：窗走真人红 X 同路径关闭）；纯程序隐藏
+        （ctl='hide' 在案）不触发——窗是脸不是命。"""
+        while not self._stop.wait(self.HEARTBEAT_SEC):
+            try:                                # 心跳先行：即使后续读命令出错也要摸
+                with open(self._beat, 'a', encoding='utf-8') as f:
+                    f.write('.')
+            except OSError:
+                pass
+            try:
+                with open(self._ctl, 'r', encoding='utf-8') as f:
+                    cmd = f.read().strip()
+            except OSError:
+                cmd = ''
+            if cmd == 'closed':
+                sys.stderr.write('femo_daemon: 日志镜窗被关闭——关窗=杀引擎，散场。\n')
+                os._exit(0)
+            if cmd == 'close-test' and not self._close_test_done:
+                self._close_test_done = True    # 只转发一次（窗写回 closed 前会读老帧）
+                try:
+                    with open(self._ctl, 'w', encoding='utf-8') as f:
+                        f.write('close-test')
+                except OSError:
+                    pass
+                continue
+            if cmd == 'hide':
+                continue                        # 程序隐藏在案，子进程死了也不算「真人关窗」
+            if not self.is_alive():
+                sys.stderr.write('femo_daemon: mac 日志镜窗子进程退场（非人为关窗）——镜窗弃了，引擎照常。\n')
+                return
+
+    def _make_pump(self, append):               # 接口对齐（Win32 版同名）：日志跟随后在子进程内
+        return lambda: None
+
 class _ConsoleGate:
     """镜窗可见性闸（2026-09-30 设置中心刀，取代出生一次性的 _open_console）：
     愿望（setting.json 的 console_window，按宿主格，setting.py 是唯一读写口）
@@ -619,7 +924,12 @@ class _ConsoleGate:
         self._shown = False                # 已应用态：只在翻转时碰 ShowWindow（常驻 SW_SHOW 会反复抢焦点）
         self._last_create = 0.0
         self._lock = threading.Lock()      # 轮询线程与 /cmd 线程并发 reconcile
-        self._muted = bool(disabled) or os.name != 'nt' \
+        # 2026-10-10 mac 镜窗补齐：静音只剩三种正当理由（显式关掉/测试沙盒/
+        # 终端人守着）。os.name != 'nt' 曾把 mac 一票静音——那是 Win32 独占实
+        # 现的时代尾巴；mac 现在有 JXA 原生镜窗（_LogMirrorWindowMac），与
+        # Windows 同权参与设置中心。
+        self._mirror_cls = _LogMirrorWindow if os.name == 'nt' else _LogMirrorWindowMac
+        self._muted = bool(disabled) \
             or str(os.environ.get('FEMO_DAEMON_CONSOLE', '')).strip() == '0' \
             or sys.stderr.isatty() or sys.stdout.isatty()
 
@@ -647,7 +957,7 @@ class _ConsoleGate:
                             or not os.path.isfile(self._log_path)):
                         return                    # 刚炸过/极早夭（镜无可镜）：下拍再说
                     self._last_create = now
-                    self._window = _LogMirrorWindow(self._log_path)   # 出生即亮
+                    self._window = self._mirror_cls(self._log_path)   # 出生即亮
                     self._shown = True
                 elif not self._shown:
                     self._window.set_shown(True)
@@ -1111,6 +1421,15 @@ def main():
                             addr.get('pid') or '?'))
         return 0
 
+    # 出生清场（2026-10-12 拍板「先杀 8790，再拉」）：端口目标镜像
+    # resolve_port 的解析——env 压 0（测试沙盒惯例，随机口不碰 8790 段）
+    # 时无事可清。让贤（同根活口）与「先到开庙」同款：进程自退，绝不朝
+    # 自家人动手。沙盒出生/ARM=0 时清场歇手（见 _clear_home_port）。
+    _env_port = os.environ.get('FEMO_PROJECTION_PORT', '')
+    _home_port = int(_env_port) if _env_port.isdigit() else 8790
+    if _home_port and not _clear_home_port(_home_port, args.data_dir):
+        return 0                                # 同根活口让贤：本进程自退
+
     hub = ProjectionHub(data_dir=args.data_dir)
     # 绑定先于写账，账由收口循环按探活裁决写（2026-09-28 镜窗成群事故收口）：
     # 旧法绑定即无条件覆写账、再睡 1.5s 看「账上是不是自己的 pid」——并发出生
@@ -1174,7 +1493,7 @@ def main():
     # running 但宿主全离线的场不陪死等——停场诚实挂起（信柜/断点留盘，回来
     # 续跑收养在柜信）；挂起档在场不影响退场。宽限防宿主重启间隙误杀。
     from femo2host import femo_api
-    _GRACE = float(os.environ.get('FEMO_DAEMON_IDLE_GRACE_SEC') or 60)
+    _GRACE = float(os.environ.get('FEMO_DAEMON_IDLE_GRACE_SEC') or 300)
     _PERIOD = float(os.environ.get('FEMO_DAEMON_WATCHDOG_PERIOD_SEC') or 30)
     last_alive = time.monotonic()                   # 出生即起算：刚醒簿子空不算离线
     try:

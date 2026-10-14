@@ -109,19 +109,32 @@ def _get_records_visible_to(
     max_turns: int = 20,
     offset: int = 0,
     after_turn: Optional[int] = None,
+    actor_ids: List[str] = None,
 ) -> List[Dict[str, Any]]:
     """获取指定 user 或 soul 可见的对话记录（仅当前 session）。
 
     after_turn：只取 turn_id > after_turn 的行（增量窗口；None=不过滤）。
+
+    【actor_scope 第三通道（2026-10-11 双user 刀A）】作者拍板可见性三本账：
+    戏内可见性归 actor_scope 和 soul_scope（scope 写了谁就存谁）；user_scope
+    是参与权存证（哪个人类用户拥有或参与了这段记录），不参与戏内可见性判定。
+    行分两代：
+      · 旧行（actor_scope 列为空串，列补列前的存量）——完全走旧口径（提问者
+        全裸=全可见；user/soul 两通道），行为零变化；
+      · 新行（actor_scope 恒为 JSON 数组，'[]' 也是）——三 scope 全空=全员
+        可见（作者拍板）；否则按 soul/actor 两通道判（提问者 soul ∈ 行
+        soul_scope，或提问者 @ 名 ∈ 行 actor_scope）。
     """
     user_ids = user_ids or []
     soul_ids = soul_ids or []
+    actor_ids = actor_ids or []
     conn = _get_conn()
     results = []
 
     query = """
         SELECT session_id, turn_id, oratio_idx, user_prompt AS content,
-               timestamp, user_id, soul_id, user_scope, soul_scope,
+               timestamp, user_id, soul_id, user_scope, soul_scope, actor_scope,
+               actor,
                'human' AS source
         FROM dialog
     """
@@ -136,26 +149,36 @@ def _get_records_visible_to(
         query += " WHERE " + " AND ".join(conditions)
     query += " ORDER BY session_id, turn_id, oratio_idx DESC"
 
+    def _visible(row) -> bool:
+        """行可见性判定（dialog / react 两表共用一份，防两处漂移）。"""
+        row_user = parse_scope_field(row["user_scope"] or "[]")
+        row_soul = parse_scope_field(row["soul_scope"] or "[]")
+        row_actor_raw = row["actor_scope"] if "actor_scope" in row.keys() else ''
+        row_actor = parse_scope_field(row_actor_raw or "[]")
+        if not row_actor_raw:
+            # 旧行（补列前落库）：旧口径原样——提问者全裸=全可见；user/soul 匹配。
+            no_filter = not user_ids and not soul_ids
+            match_user = user_ids and ids_match_scope(row_user, user_ids)
+            match_soul = soul_ids and ids_match_scope(row_soul, soul_ids)
+            return no_filter or bool(match_user) or bool(match_soul)
+        # 新行：三 scope 全空=全员可见；否则 soul/actor 两通道（user 维度是
+        # 参与权存证，不判戏内可见性——作者拍板「戏内可见性归 Actor 和 Soul」）。
+        if not row_user and not row_soul and not row_actor:
+            return True
+        match_soul = soul_ids and ids_match_scope(row_soul, soul_ids)
+        match_actor = actor_ids and ids_match_scope(row_actor, actor_ids)
+        return bool(match_soul) or bool(match_actor)
+
     cursor = conn.execute(query, params)
     for row in cursor:
-        user_scope = parse_scope_field(row["user_scope"] or "[]")
-        soul_scope = parse_scope_field(row["soul_scope"] or "[]")
-        # 无 user 无 soul（裸 actor）：不过滤——本 session 全部记录可见
-        # （无角色设定 = 无隔离；有 user/soul 时行为不变）。
-        no_filter = not user_ids and not soul_ids
-        match_user = user_ids and ids_match_scope(user_scope, user_ids)
-        match_soul = soul_ids and ids_match_scope(soul_scope, soul_ids)
-        print(f"[ctx-dbg] dialog turn={row['turn_id']} src={row['source']} "
-              f"u_scope={user_scope} s_scope={soul_scope} "
-              f"ask_u={user_ids} ask_s={soul_ids} no_filter={no_filter} "
-              f"match_user={match_user} match_soul={match_soul}")
-        if no_filter or match_user or match_soul:
+        if _visible(row):
             results.append(dict(row))
 
     if include_ai:
         query2 = """
             SELECT session_id, turn_id, step_idx, response AS content,
-                   timestamp, soul_id, user_scope, soul_scope,
+                   timestamp, soul_id, user_scope, soul_scope, actor_scope,
+                   actor,
                    cot, tool_call, tool_result,
                    'ai' AS source
             FROM react_steps
@@ -166,16 +189,7 @@ def _get_records_visible_to(
 
         cursor2 = conn.execute(query2, params)
         for row in cursor2:
-            user_scope = parse_scope_field(row["user_scope"] or "[]")
-            soul_scope = parse_scope_field(row["soul_scope"] or "[]")
-            no_filter = not user_ids and not soul_ids
-            match_user = user_ids and ids_match_scope(user_scope, user_ids)
-            match_soul = soul_ids and ids_match_scope(soul_scope, soul_ids)
-            print(f"[ctx-dbg] react turn={row['turn_id']} src={row['source']} "
-                  f"u_scope={user_scope} s_scope={soul_scope} "
-                  f"ask_u={user_ids} ask_s={soul_ids} no_filter={no_filter} "
-                  f"match_user={match_user} match_soul={match_soul}")
-            if no_filter or match_user or match_soul:
+            if _visible(row):
                 results.append(dict(row))
 
     conn.close()
@@ -211,15 +225,21 @@ def _get_records_visible_to(
 
 
 def _actor_scope_ids(actor_info: dict) -> tuple:
-    """从 actor_info 提取 (user_ids, soul_ids) 提问者身份（原 findThisSession 内联逻辑）"""
+    """从 actor_info 提取 (user_ids, soul_ids, actor_ids) 提问者身份。
+
+    actor_ids（2026-10-11 双user 刀A）：@ 全名（actor_info['actor']，引擎拼
+    actor_info 时随行）——读侧 actor_scope 匹配的钥匙，AI 人类都有。"""
     user_ids = []
     soul_ids = []
+    actor_ids = []
     info = actor_info or {}
     if "user" in info:
         user_ids.append(str(info["user"]))
     if "soul" in info:
         soul_ids.append(str(info["soul"]))
-    return user_ids, soul_ids
+    if info.get("actor"):
+        actor_ids.append(str(info["actor"]))
+    return user_ids, soul_ids, actor_ids
 
 
 def _last_speech_turn(session_id: int, soul_id: str) -> Optional[int]:
@@ -252,7 +272,9 @@ def _render_context(records: List[Dict[str, Any]], soul_ids: List[str],
     单名（原行为）。
 
     as_json=True：结构化形态——发言条目列表的 JSON 串（ensure_ascii=False）。
-    每条 {"soul_id", "soul_name", "steps": [...]}；steps = 该发言的逐轮轨迹：
+    每条 {"actor", "soul_name", "steps": [...]}（2026-10-11 刀H 定稿：第一格=
+    剧本 actor 名，第二格=soul_name 位——AI 的 soul 名 / 人类的绑定 user 显示
+    名；soul id 不再进上下文）；steps = 该发言的逐轮轨迹：
       - dialog 行（旁白/提醒/人类输入）天然单轮 → steps 只有一个
         {"response": 内容}；
       - AI 发言按 react 轮逐轮展开，每轮 {"cot"?, "tool_call"?, "tool_result"?,
@@ -293,47 +315,58 @@ def _render_context(records: List[Dict[str, Any]], soul_ids: List[str],
             return s
         return str(raw)
 
-    def get_name(record):
+    def get_names(record):
+        """条目双名拆分（2026-10-11 用户拍板，刀H）：返回 (actor, soul_name)。
+        actor=剧本里的 actor 名（Chronica actor 列直读；旧行/列空回退 actors_def
+        的角色映射；没有就是空串）。soul_name 位：AI=soul 的 soul_name（无绑定
+        soul 或 soul 无名=空）；人类=绑定 user 的 user_name（无绑定/无名=空）。
+        soul id 不再进上下文（用户拍板「不显示 soul id」）。返回 None=整条不进
+        （引擎内部行：femo-/femoshow- 前缀之外的 femo- 系）。"""
+        row_actor = ""
+        try:
+            if "actor" in record.keys():
+                row_actor = str(record.get("actor") or "").strip()
+        except AttributeError:
+            row_actor = str(record.get("actor") or "").strip()
         source = record.get("source")
         if source == "human":
             uid = _parse_first_id(record.get("user_id"))
             row_soul = _parse_first_id(record.get("soul_id", ""))
-            # 角色名：先按行 user_id 认领（source 落库行），再按行 soul_id 兜底
-            # （无 source 回退 owner 的行）——人类角色自己的行两种键都可能带。
-            role = (human_user_map.get(uid) if uid else None) \
-                or (human_soul_map.get(row_soul) if row_soul else None)
-            if not uid and not row_soul:
-                return _dual_name(role, "用户")
             if uid and uid.startswith('femoshow-'):
-                return "[节点提醒]"
+                return ("[节点提醒]", "")
             if uid and uid.startswith('femo-'):
                 return None
-            # 括号名（2026-09-12 拍板）：行带 soul_id → Soul name；无 soul_id
-            # → user id 对应的 user name（查无此人退 uid 原样）
-            if row_soul:
-                if row_soul not in name_cache:
-                    soul = get_soul_by_id(row_soul)
-                    name_cache[row_soul] = soul.get("soul_name", row_soul) if soul else row_soul
-                return _dual_name(role, name_cache[row_soul])
-            if uid not in name_cache:
-                user = get_user_by_id(uid)
-                name_cache[uid] = user.get("user_name", uid) if user else uid
-            return _dual_name(role, name_cache[uid])
+            # actor：Chronica 列直读优先；旧行回退 actors_def 认领（先按行
+            # user_id，再按行 soul_id——无 source 回退 owner 的行两种键都可能带）
+            role = (human_user_map.get(uid) if uid else None) \
+                or (human_soul_map.get(row_soul) if row_soul else None)
+            actor = row_actor or role or ""
+            # 第二个显示位：人类读绑定 user 的 user_name（用户拍板「有绑定 user
+            # 就显示 user name，没绑定或没写 name 就留空」）
+            soul_disp = ""
+            if uid:
+                if uid not in name_cache:
+                    user = get_user_by_id(uid)
+                    name_cache[uid] = str((user or {}).get("user_name") or "").strip()
+                soul_disp = name_cache[uid]
+            return (actor, soul_disp)
         else:  # ai
             sid = _parse_first_id(record.get("soul_id"))
             if not sid:
-                # 裸角色行（无 soul 无 source:main，落库 soul_id=''）：无键可认领，
-                # 维持 "AI" 兜底
-                return "AI"
-            if sid == 'main':
-                # source:main 裸天使伪 soul（无角色卡）：括号名=model id 'main'
-                # （2026-09-12 拍板："如果是main就显示main"）；戏中名按 actors_def
-                # 的 source:main 声明认领。投影窗 speaker 行走宿主 actor_name，不受此影响
-                return _dual_name(ai_soul_map.get('main'), "main")
+                # 裸角色行（无 soul）：无键可认领，actor 尽量给（列上有就上）
+                return (row_actor, "")
+            # actor：Chronica 列直读优先（台词行记执行者角色名）；旧行回退
+            # actors_def 的 soul→角色 映射（source:main 裸天使走 'main' 键）
+            actor = row_actor or str(ai_soul_map.get(sid) or "")
+            # 第二个显示位：soul 的 soul_name（用户拍板「有绑定 soul 就显示
+            # soul name，没绑定或这个 soul 没有 name 就留空」）——source:main
+            # 伪 soul 无角色卡，旧版强显 'main' 的兜底退役，留空。
+            soul_disp = ""
             if sid not in name_cache:
                 soul = get_soul_by_id(sid)
-                name_cache[sid] = soul.get("soul_name", sid) if soul else sid
-            return _dual_name(ai_soul_map.get(sid), name_cache[sid])
+                name_cache[sid] = str((soul or {}).get("soul_name") or "").strip()
+            soul_disp = name_cache[sid]
+            return (actor, soul_disp)
 
     def _is_self(row):
         row_soul = str(row.get("soul_id") or "")
@@ -347,26 +380,29 @@ def _render_context(records: List[Dict[str, Any]], soul_ids: List[str],
     items = []
     seq = 0
     for r in records:
-        name = get_name(r)
-        if name is None:
+        names = get_names(r)
+        if names is None:
             continue
         ts = r.get("timestamp", 0) or 0
         turn = r.get("turn_id", 0) or 0
         if r.get("source") == "ai":
             key = (turn, str(r.get("soul_id") or ""))
-            g = ai_groups.setdefault(key, {"rows": [], "ts": ts, "name": name, "self": _is_self(r)})
+            g = ai_groups.setdefault(key, {"rows": [], "ts": ts, "names": names, "self": _is_self(r)})
             g["rows"].append(r)
             g["ts"] = min(g["ts"], ts)
         else:
             entry = {
-                "soul_id": str(r.get("soul_id") or ""),
-                "soul_name": name,
+                # 刀H 条目形状（2026-10-11 用户拍板）：第一格=actor name（剧本
+                # 角色名），第二格=soul_name 位（人类=user 显示名）——soul id
+                # 不再进上下文。
+                "actor": names[0],
+                "soul_name": names[1],
                 # 统一条目形状（2026-09-13 v2）：一切发言都是 steps——dialog 行
                 # （旁白/提醒/人类输入）天然单轮，AI 行见下方逐 react 轮展开。
                 "steps": [{"response": r.get("content", "")}],
             }
             # femoshow-* 行 = 节点提醒（showprompt 的落库形态）——文本形态渲染成
-            # [节点提醒] 前缀（get_name 已返回），JSON 形态加标记位供消费方识别。
+            # [节点提醒] 前缀（get_names 已返回），JSON 形态加标记位供消费方识别。
             if str(r.get("user_id") or "").startswith("femoshow-"):
                 entry["showprompt"] = True
             items.append((turn, ts, r.get("oratio_idx", 0) or 0, seq, entry, None))
@@ -411,7 +447,7 @@ def _render_context(records: List[Dict[str, Any]], soul_ids: List[str],
                 steps.append(step)
         if not rounds:
             continue
-        entry = {"soul_id": key[1], "soul_name": g["name"], "steps": steps}
+        entry = {"actor": g["names"][0], "soul_name": g["names"][1], "steps": steps}
         # idx 取大数：同一 turn 内 react 块永远排在 prompt/show/人类输入之后
         items.append((key[0], g["ts"], 10 ** 9, seq, entry, rounds))
         seq += 1
@@ -420,10 +456,13 @@ def _render_context(records: List[Dict[str, Any]], soul_ids: List[str],
         return json.dumps([it[4] for it in items], ensure_ascii=False)
     lines = []
     for _, _, _, _, entry, rounds in items:
+        # 文本形态双名拼装沿用旧观感（刀H：条目改存 actor/soul_name 两格，
+        # 双名 = '@角色（显示名）'；两格全空才退简洁兜底——兼容壳路径用）
+        nm = _dual_name(entry.get('actor', ''), entry.get('soul_name', '')) or '未署名'
         if rounds is None:
-            lines.append(f"[{entry['soul_name']}]：\n{entry['steps'][0]['response']}")
+            lines.append(f"[{nm}]：\n{entry['steps'][0]['response']}")
         else:
-            lines.append(f"[{entry['soul_name']}]：\n" + "\n\n".join(rounds))
+            lines.append(f"[{nm}]：\n" + "\n\n".join(rounds))
     return "\n\n".join(lines)
 
 
@@ -530,7 +569,7 @@ def _fetch_visible(session_id: int, actor_info: dict, mode: str):
     full=从头全量（原有行为，不动游标不剔除自己）；incremental/FFTI=交付
     游标之后（缺键查库定起点，无既往发言=从头），窗口剔除自己、交付后推
     游标。返回 (records, soul_ids)。"""
-    user_ids, soul_ids = _actor_scope_ids(actor_info)
+    user_ids, soul_ids, actor_ids = _actor_scope_ids(actor_info)
     ask_soul = soul_ids[0] if soul_ids else ''
     track = mode in (MODE_INCREMENTAL, MODE_FIRST_FULL_THEN_INCREMENTAL)
     after_turn = _delivery_cursor(session_id, ask_soul) if track else None
@@ -541,6 +580,7 @@ def _fetch_visible(session_id: int, actor_info: dict, mode: str):
         include_ai=True,
         max_turns=999999,  # 足够大的数，取所有记录
         after_turn=after_turn,  # 增量窗口=交付游标（2026-09-16 修：算了没传=增量恒全量）
+        actor_ids=actor_ids if actor_ids else None,
     )
     if not track:
         return records, soul_ids
@@ -626,7 +666,7 @@ def resolve_context_mode(session_id: int, actor_info: dict, mode: str) -> str:
     带 system 层，之后增量只带增量面（2026-09-13 上下文 JSON 化配套）。"""
     if mode != MODE_FIRST_FULL_THEN_INCREMENTAL:
         return mode
-    _, soul_ids = _actor_scope_ids(actor_info or {})
+    _u, soul_ids, _a = _actor_scope_ids(actor_info or {})
     ask_soul = soul_ids[0] if soul_ids else ''
     return MODE_FULL if _last_speech_turn(session_id, ask_soul) is None else MODE_INCREMENTAL
 
@@ -634,10 +674,12 @@ def resolve_context_mode(session_id: int, actor_info: dict, mode: str) -> str:
 def build_session_context_json(session_id: int, actor_info: dict,
                                mode: str = MODE_FULL,
                                actors_def: dict = None) -> str:
-    """build_session_context 的 JSON 形态（2026-09-13 上下文 JSON 化）：
-    返回发言条目列表的 JSON 串，每条 {"soul_id", "soul_name", "steps": [...]}
-    ——steps 为逐轮轨迹（dialog 行单轮；AI 行按 react 轮展开，每轮 cot /
-    tool_call / tool_result / response 按键存在性表达 VISIBILITY）。
+    """build_session_context 的 JSON 形态（2026-09-13 上下文 JSON 化；
+    2026-10-11 刀H 条目改 {"actor", "soul_name", "steps"}）：返回发言条目列表
+    的 JSON 串，actor=剧本角色名、soul_name 位=AI 的 soul 名 / 人类的绑定
+    user 显示名（soul id 不再进上下文）——steps 为逐轮轨迹（dialog 行单轮；
+    AI 行按 react 轮展开，每轮 cot / tool_call / tool_result / response 按键
+    存在性表达 VISIBILITY）。
     mode 语义与 build_session_context 完全一致；未知 mode 同样硬报错。"""
     if mode not in _KNOWN_MODES:
         raise ValueError(

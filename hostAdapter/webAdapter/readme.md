@@ -136,12 +136,15 @@ webAdapter/          ← chrome://extensions 加载这个目录
 │   │                        （多站点：按注册表匹配标签页/围栏/开页/补注入；SW=module）
 │   ├── bubble.js          FEMO 悬浮球——机器公共 UI：在役站点都亮（background 按
 │   │                        PROBE_MODE 统一附加），取证站点不亮；点击开侧栏、拖拽、右键暂隐
-│   ├── sidepanel.html     灵魂面板壳（席位列表/灵魂 chip/手工发消息/人类席；双标签页
-│   │                        ——第二标签内嵌本地投影中心；样式内联；字体链首位带
-│   │                        生僻字补字字体（数据内嵌，同上口径，2026-10-08））
+│   ├── sidepanel.html     席位面板壳（四标签页：演员/灵魂/投影中心/调试——演员页
+│   │                        2026-10-10 由灵魂页复制，卡序=人类席/FEMO脚本/席位/
+│   │                        快捷；投影中心标签内嵌本地 hub 页；样式内联；字体链
+│   │                        首位带生僻字补字字体（数据内嵌，同上口径，2026-10-08））
 │   └── sidepanel/         面板逻辑模块（module）：main 总装（状态线/轮询/标签页/
-│                           投影 iframe）+ seats 席位卡 / feeds 收话与流水 /
-│                           human-seat 人类席 / run-control 挂载运行与状态线 /
+│                           共享卡按页归位/投影 iframe）+ seats 席位卡 / actors 演员
+│                           席位卡（真绑定，@ 全名）/ reconnect 状态点重连（两个
+│                           席位页共吃）/ feeds 收话与流水 / human-seat 人类席 /
+│                           run-control 挂载运行与状态线（点名含演员两桶）/
 │                           svclog 服务日志 / conn 通道
 ├── tests/                 node --test 单测 + 真引擎/服务冒烟
 └── web.host.manifest.json  宿主清单（host=web）
@@ -167,6 +170,27 @@ webAdapter/          ← chrome://extensions 加载这个目录
   赋值契约、运行回执措辞——唯一活在 `shared/`，画法（侧栏卡片/操作台表格）
   留各页。同一把尺子：同样的判断写两份就必然漂移（操作台人类席漏变量赋值
   就是实案）。
+- **演员标签页（2026-10-10）**：侧栏「演员」标签（在灵魂页左边，用户拍板），版式
+  自灵魂页复制、卡序改「FEMO脚本在前、席位在后」（快捷卡照旧压底，人类席卡照旧
+  最顶上）；两页的席位卡各养各的容器、各画各的文案，但**人类席卡/FEMO脚本卡/
+  快捷卡三张共用同一份 DOM**——切页时总装按各页版式搬运归位，不复制第二份模块
+  逻辑（绑定/挂载/运行的状态两页天然一致）；点状态点重连的流程也收成一份
+  （reconnect 件）。
+- **演员绑定账——第二本账（2026-10-10）**：与 cast 选角账（键=soul）平行的第二本
+  账，键=**@actor 全名照抄**（@ 是名字的一部分，语法文档铁律「任何地方不得去掉」），
+  正身住 hub `actor-preferences.json`（与 cast-preferences 同构：提名制、一席一格、
+  seq 选举），公共层 `actor-core.mjs` 是宿主侧唯一读写口。条目带 **type** 格：
+  `ai`=绑定指向某宿主某会话（host+sid 正身）、`human`=绑定指向人（user_id 格先立
+  框架——**待补充 user id 存储逻辑**，多 user 是并行会话的活）、缺省=只提名未
+  定性（@actor 只带名字、开演前再定性为 ai/human 的预备基础设施）。本宿主 AI
+  会话绑定走 `/seats/actor-bind`，恒 type='ai'。
+- **演员校验以 femo 脚本为先（2026-10-10 用户拍板，判据与灵魂不同）**：绑定与
+  点名都拿**已挂载脚本的演员表**（tools-core `scriptActors`——actors 区全量解析，
+  ai/human 都收、@ 全名、source:main 也在内）对账：绑了剧本里没有的演员=绑错
+  名字，**报错拦下**（绑定当场 404；换剧本后点名再拦）；少绑=**warning 不拦运行**
+  （点名 actorCheck.warnings 随回执上墙，文案自带「不拦运行」）。引擎的四桶错误
+  分类（FEMO_errors.py）住引擎进程内，femo2host 不引引擎件——宿主侧校验口径
+  照例住 shared/ 与公共层解析件。
 - **本宿主拉起的引擎不开窗，关灯走侧栏「关闭服务」（2026-09-29）**：常驻引擎
   被代拉时桌面那间日志镜窗是引擎自己开的（femo_daemon._open_console）——本
   适配器拉桥时注入 hideConsole，引擎就自不开窗，桌面不再长黑窗。引擎的关灯
@@ -262,7 +286,7 @@ webAdapter/          ← chrome://extensions 加载这个目录
 
 ## 跑起来
 
-**首选：侧栏一键启动**（新装机只需双击一次 start-service.cmd）
+**首选：侧栏一键启动**（新装机只需双击一次启动脚本：Windows `start-service.cmd`，macOS `start-service.command`）
 
 1. 浏览器扩展页（chrome://extensions 或 edge://extensions）→ 开发者模式 →
    加载解压扩展 → 选 webAdapter/ 本身（manifest.json 在适配器根，代码在
@@ -282,6 +306,21 @@ webAdapter/          ← chrome://extensions 加载这个目录
    里的「一键启动本地服务」按钮也能靠 Native Messaging 把它拉起来（扩展→
    Chrome→native/web-launcher → 拉起 node 服务，分离启动不随浏览器关闭而死；
    已在跑时幂等不重复拉）。
+   **macOS 对应物**：双击 `femo-plugin/hostAdapter/webAdapter/start-service.command`
+   （Finder 双击=Terminal 打开；语义与 cmd 版同款：cd 到目录→`node server/service.mjs`，
+   启动即自动登记）。登记是同款三件套的 mac 版：host manifest 的 path 指向
+   `native/web-launcher.sh`（exec 直替进程的壳，stdio 帧原样继承，无需编译二进制），
+   `node.path` 提示文件同款写入（Chrome 拉起的宿主进程 PATH 极简，靠它找 node；
+   壳内查找顺序 PATH→/opt/homebrew/bin→/usr/local/bin→提示文件，与 exe 壳同款），
+   登记文件投进 `~/Library/Application Support/` 下 Google Chrome、Microsoft Edge、
+   Chromium 三家浏览器的 `NativeMessagingHosts/com.femo.web_launcher.json`
+   （免管理员，幂等；浏览器只认自家目录，与 Windows 只认自家注册表键同款脾气）。
+   侧栏横幅与一键启动报错指路按 `navigator.userAgent` 平台分流：mac 指
+   `.command`，Windows 指 `.cmd`。
+   **换电脑拷贝须知**：`native/com.femo.web_launcher.json` 与 `native/node.path`
+   是服务每次启动自动重写的**本机生成物**（内含本机绝对路径）——整包拷去别的
+   电脑不用带、也不该手动改，新机首次双击启动脚本即自动重生成；`user_data/`
+   是你的数据世界（角色库/台账/日志），带不带随你，不带则新机从零建世界。
 3. `native/install-native-host.mjs` 降级为手动登记入口（改了 manifest 的 key
    之后想立刻重登记、或不想启动服务只想登记时用），日常不用跑。
 
@@ -305,15 +344,17 @@ node server/service.mjs            # 监听 127.0.0.1:8796；FEMO_WEB_PORT 可�
 **侧栏点「一键启动」报启动失败**——按顺序查：
 
 1. 报错里含「原生消息宿主」字样 = 没登记：首次使用由于系统限制，必须由人
-   亲手双击 `femo-plugin\hostAdapter\webAdapter\start-service.cmd` 启动一次
+   亲手双击启动脚本（Windows `femo-plugin\hostAdapter\webAdapter\start-service.cmd` /
+   macOS `femo-plugin/hostAdapter/webAdapter/start-service.command`）启动一次
    （启动即自动登记；之后边栏一键启动永久可用），或手动
    `node native/install-native-host.mjs`。报
    「Access … forbidden」= 浏览器扩展页里的 ID 与登记的 allowed_origins 对不上
    （多半是扩展没重载、还在用改 key 之前的旧 ID）：重载扩展再看 ID。
    报「Error when communicating with the native messaging host」= 宿主进程没
-   跑起来或帧没送到：新版 Chromium/Edge 对宿主走「可执行文件直启」，批处理壳
-   起不来——确认 host manifest 的 path 指的是 `web-launcher.exe`（登记器会
-   自动编译，缺 csc.exe 时按报错装 .NET Framework 4.x 后重跑）；本机 node 不在
+   跑起来或帧没送到：新版 Chromium/Edge 对宿主走「可执行文件直启」，Windows 上
+   批处理壳起不来——确认 host manifest 的 path 指的是启动壳（Windows=
+   `web-launcher.exe`，登记器会自动编译，缺 csc.exe 时按报错装 .NET Framework 4.x
+   后重跑；macOS=`web-launcher.sh`，登记器自动 chmod +x）；本机 node 不在
    系统 PATH 时靠 native/node.path 提示文件，别删它，node 挪窝后重启服务
    （自动登记会刷新）。
 2. 已登记还报「探活超时」= 服务拉起后起不来：手动跑 `node server/service.mjs`

@@ -15,6 +15,9 @@ showprompt 属于FEMO脚本正经旁白，属于正经对话流的一部分。
   python chronica.py --list 5        # 最近 5 个场次一览（标题+调用数）
   python chronica.py 869 --scope     # 每行附带可见性信息（排查视野问题用）
   python chronica.py 869 --full      # 发言全文不截断（默认对话流行截 110 字、指令 90 字）
+  python chronica.py 869 --user u001 # 只看该 user 参与的行，自己的发言标注「(我)」
+                                     # （2026-10-11 双user 刀E：user_scope=参与权，
+                                     #  多 user 共库时各翻各的；user_scope 空=全员可翻）
 
 WAL 只读连接（mode=ro），与运行中的引擎互不干扰；
 无需复制副本（复制法是旧文件沙箱时代的绕路，已废弃）。
@@ -85,12 +88,49 @@ def _clip(text, n):
     return str(text).replace("\n", " ")[:n]
 
 
+def _first_id(raw):
+    """JSON 数组字段的首个 id（user_id / actor 列共用读法；坏值回原样）。"""
+    try:
+        arr = json.loads(raw)
+        return str(arr[0]) if isinstance(arr, list) and arr else ""
+    except Exception:
+        return str(raw or "")
+
+
+def _json_has(raw, uid):
+    """JSON 数组字段是否含 uid（user_scope 参与权过滤用；空=无门槛）。"""
+    if not uid:
+        return True
+    if not raw:
+        return True   # user_scope 空=全员可见（拍板：无参与权门槛不拦）
+    try:
+        arr = json.loads(raw)
+        return uid in [str(x) for x in arr] if isinstance(arr, list) else uid == str(raw)
+    except Exception:
+        return uid == str(raw)
+
+
+def _actor_of(actor_raw, uid_raw):
+    """行上角色名显示（2026-10-11 双user 刀E）：actor 列正身（@ 全名，AI 人类
+    同列）；旧行 actor 空=按 user_id 首个 id 兜着显示（老账无 actor 列时代）。"""
+    a = str(actor_raw or '').strip()
+    if a and a != 'femo':
+        return a
+    u = _first_id(uid_raw)
+    return f'({u})' if u and not u.startswith(('femo', 'femoshow')) else ''
+
+
 def main():
     args = sys.argv[1:]
     show_scope = "--scope" in args
     args = [a for a in args if a != "--scope"]
     show_full = "--full" in args
     args = [a for a in args if a != "--full"]
+    user = ""
+    if "--user" in args:
+        i = args.index("--user")
+        user = str(args[i + 1]) if len(args) > i + 1 else ""
+        args = args[:i] + args[i + 2:]
     clip_line = 10**9 if show_full else 110   # 对话流行宽（--full=不截断）
     clip_dir = 10**9 if show_full else 90     # 幕后指令行宽
 
@@ -118,40 +158,80 @@ def main():
     print(f"=== 场次 {sid}《{row[0]}》{tag} ===")
 
     # ── 收集两表事件，统一按时间排序 ──
-    events = []  # (timestamp, kind, turn_id, text, user_scope, soul_scope)
-    for ts, tid, uid, p, us, ss in cur.execute(
-        "SELECT timestamp, turn_id, user_id, user_prompt, user_scope, soul_scope "
-        "FROM dialog WHERE session_id=? ORDER BY id", (sid,)
+    # （2026-10-11 双user 刀E）：行带 actor（执行者角色名）与 actor_scope（角色
+    # 可见性）。列在不在先问库：只读连接碰上尚未被新引擎迁移过的老账本
+    # （actor_scope 列还没 ALTER 进去）降级读旧列，响亮留痕——应急工具不挡在
+    # 库版本上，但不许假装读到了新列。
+    def _cols_of(table):
+        return {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+
+    _d_cols = _cols_of("dialog")
+    _r_cols = _cols_of("react_steps")
+    _new_cols = ('actor' in _d_cols and 'actor_scope' in _d_cols
+                 and 'actor' in _r_cols and 'actor_scope' in _r_cols)
+    if not _new_cols:
+        print("[chronica] ⚠️ 账本还是旧 schema（无 actor/actor_scope 列）——"
+              "按旧列读，角色/角色范围两栏缺席。让引擎跑一次即自动迁移。")
+
+    events = []  # dict: ts/kind/tid/text/us/ss/actor/uid/ascope
+    for row in cur.execute(
+        "SELECT timestamp, turn_id, user_id, user_prompt, user_scope, soul_scope"
+        + (", actor, actor_scope" if _new_cols else "")
+        + " FROM dialog WHERE session_id=? ORDER BY id", (sid,)
     ):
-        events.append((ts or 0, _classify(uid), tid, str(p), us, ss))
-    for ts, tid, soul, resp, us, ss, model_id in cur.execute(
-        "SELECT timestamp, turn_id, soul_id, response, user_scope, soul_scope, model_id "
-        "FROM react_steps WHERE session_id=? ORDER BY id", (sid,)
+        ts, tid, uid, p, us, ss = row[0], row[1], row[2], row[3], row[4], row[5]
+        ac = str(row[6] or '') if _new_cols else ''
+        asc = str(row[7] or '[]') if _new_cols else '[]'
+        if not _json_has(us, user):
+            continue
+        events.append({"ts": ts or 0, "kind": _classify(uid), "tid": tid,
+                       "text": str(p), "us": us, "ss": ss,
+                       "actor": ac, "uid": _first_id(uid), "ascope": asc})
+    for row in cur.execute(
+        "SELECT timestamp, turn_id, soul_id, response, user_scope, soul_scope, model_id"
+        + (", actor, actor_scope" if _new_cols else "")
+        + " FROM react_steps WHERE session_id=? ORDER BY id", (sid,)
     ):
+        ts, tid, soul, resp, us, ss, model_id = row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+        ac = str(row[7] or '') if _new_cols else ''
+        asc = str(row[8] or '[]') if _new_cols else '[]'
+        if not _json_has(us, user):
+            continue
         # model_id（2026-10-02 存储层贯通）：本轮实际响应出处——provider/model
         # 或 web:<站点名>（main=主模型下场渠道标记）；空=宿主未实现/未取到。
         via = f" [via {model_id}]" if str(model_id or '').strip() else ""
-        events.append((ts or 0, "ai", tid, f"{soul}: {resp}{via}", us, ss))
-    events.sort(key=lambda e: e[0])
+        events.append({"ts": ts or 0, "kind": "ai", "tid": tid,
+                       "text": f"{soul}: {resp}{via}", "us": us, "ss": ss,
+                       "actor": ac, "uid": "", "ascope": asc})
+    events.sort(key=lambda e: e["ts"])
+
+    def _who(kind, ev):
+        base = {"narration": "旁白", "ai": "AI", "human": "人类"}[kind]
+        a = _actor_of(ev["actor"], ev["uid"])
+        tag = f"{base}·{a}" if a else base
+        if user and ev["kind"] == "human" and ev["uid"] == user:
+            tag += "(我)"
+        return tag
 
     # ── 第一幕：对话流（旁白 / AI / 人类）──
     print("\n─── 对话流 ───")
-    for ts, kind, tid, text, us, ss in events:
-        if kind == "directive":
+    for ev in events:
+        if ev["kind"] == "directive":
             continue
-        who = {"narration": "旁白", "ai": "AI", "human": "人类"}[kind]
-        line = f"  [{who}] {_clip(text, clip_line)}"
+        line = f"  [{_who(ev['kind'], ev)}] {_clip(ev['text'], clip_line)}"
         if show_scope:
-            line += f"\n        可见用户={_scopes(us)} 可见角色={_scopes(ss)}"
+            line += (f"\n        可见用户={_scopes(ev['us'])} 可见角色={_scopes(ev['ss'])}"
+                     f" 角色范围={_scopes(ev['ascope'])}")
         print(line)
 
     # ── 第二幕：幕后指令（prompt，非对话流）──
-    directives = [e for e in events if e[1] == "directive"]
+    directives = [e for e in events if e["kind"] == "directive"]
     print(f"\n─── 幕后指令（prompt × {len(directives)}，不属对话流）───")
-    for ts, kind, tid, text, us, ss in directives:
-        line = f"  t{tid}: {_clip(text, clip_dir)}"
+    for ev in directives:
+        line = f"  t{ev['tid']}: {_clip(ev['text'], clip_dir)}"
         if show_scope:
-            line += f"\n        可见用户={_scopes(us)} 可见角色={_scopes(ss)}"
+            line += (f"\n        可见用户={_scopes(ev['us'])} 可见角色={_scopes(ev['ss'])}"
+                     f" 角色范围={_scopes(ev['ascope'])}")
         print(line)
     conn.close()
 

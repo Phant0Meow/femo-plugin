@@ -102,7 +102,7 @@ BLOCK_KEYS = {
     'basic_output': '输出风格/格式要求 → system 层',
     'soul': '角色 soul 卡描述（souls.description）。宿主模式不进 prompt——走子代理 persona；直连模式进 system',
     'user_info': '角色对应用户（human 身份）的资料 → system 层',
-    'context': '场上可见发言流水（scope 视角过滤后）→ user 层前部。2026-09-13 起 JSON 形态：发言条目列表，每条 {"soul_id","soul_name","steps":[...]}——steps 逐轮轨迹（dialog 行单轮；AI 行按 react 轮展开，每轮 cot/tool_call/tool_result/response 按键存在性表达 VISIBILITY），消费口径：台词=最后一个非空 response',
+    'context': '场上可见发言流水（scope 视角过滤后）→ user 层前部。2026-09-13 起 JSON 形态：发言条目列表；2026-10-11 起每条 {"actor","soul_name","steps":[...]}——actor=剧本角色名（Chronica actor 列；没有则空），soul_name 位=AI 的 soul 名 / 人类的绑定 user 显示名（没有则空；soul id 不再进上下文）；steps 逐轮轨迹（dialog 行单轮；AI 行按 react 轮展开，每轮 cot/tool_call/tool_result/response 按键存在性表达 VISIBILITY），消费口径：台词=最后一个非空 response',
     'prompt': '本节点指令 → user 层；有 memory 时 user 末尾再重复一次（提醒当前任务）',
     'memory': '该角色的记忆检索结果 → user 层中段（垫「[回忆]」提示）',
     'showprompt': '节点提醒文案（2026-09-13 起独立成块，已变量替换；不再折进 prompt——执行后端自定渲染位置，dsh 宿主折回 [提醒] 前缀）。incremental 拍与 system 层同在，随包不省',

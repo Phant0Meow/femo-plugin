@@ -10,7 +10,7 @@
 | 应用形态 | SPA；未登录访问回营销壳（`/unauth-mweb/` 资产），登录后是应用壳；自家接口全住 `/backend-api/` 前缀（40+ 条探针上报实证） | 首页 HTML + 探针 |
 | 补全接口 | **POST `/backend-api/f/conversation`**（注意带 f/ 前缀；首页发起新会话另有 POST `/backend-api/conversation/init` 引导——不是补全，别拦错）。**同前缀兄弟端点 `/backend-api/f/conversation/prepare`（sentinel 预备包，POST 非 SSE，2026-10-01 实证）不是补全**——闸只拦路径全等的本体，见下节教训 | 探针（发消息即开火） |
 | 会话页形态 | `/c/<36位连字符 UUID>`（探针地址上报实证；瞬态 `/c/WEB:<uuid>` 是路由内部形态，随后归一化，正则天然不认） | 探针 |
-| 输入框真身 | **`#prompt-textarea`**（ProseMirror 可编辑 DIV；真页盘点实证，可见输入元素唯一命中；页上另藏一个不可见的 fallback textarea，被可见过滤排除） | 探针盘点 |
+| 输入框真身 | **候选制**（2026-10-20 更正）：曾实证 `#prompt-textarea`（ProseMirror DIV），**2026-10-09 前后上游改版该 id 消失**——本体变裸 ProseMirror DIV（`placeholder="询问 ChatGPT"`），另有隐藏 textarea `#pending-conversation-input`（React 不认它状态的写入，发车后残留、需交卷后清理）。候选链见 content.js INPUT_CANDIDATES | 流行病学（248 次命中→10-09 绝迹）+ j2740 盘点 |
 | 发送钮 | `.composer-submit-button-color`（可见按钮快照实证；data-testid="send-button" 作候选兜底） | 探针快照 |
 | 会话名来源 | **双路搭车**：补全流内 `title_generation` 帧（新会话，主）+ 会话清单/详情 GET 响应（旧会话续聊，备）；document.title 恒为「ChatGPT」是死的（标题快照实证），不可用 | 探针（尾段实拍） |
 | CoT | **思考对用户隐藏**（用户实证），流里没有可收的思考正文——解析器 thinking 恒空，属设计内，不是缺口 | 用户拍板 |
@@ -49,6 +49,10 @@
 - manifest.json 的 matches / host_permissions / content_scripts[].js：site.mjs 的登记镜像。
 - 改版重新取证：探针对成例在 git 历史（本包 bdd2ca3=探针版；豆包 c2d4497=第一代探针成例、kimi 4f8de22 前身=三轮含仪表破案），照 `docs/` 教学抄回再走一遍取证。
 
+## 变更日志
+
+- **2026-10-20 composer 改版适配（j2740 _47/_63 实案定谳）**：上游 2026-10-09 前后把 composer 本体的 `#prompt-textarea` id 摘了，三条旧候选全落空——后台页被误判休眠，每回合吃「静默 30s reload」（10-15 起 98 次、10-20 半天 52 次，reload 后靠隐藏 textarea 或恰好可见的 composer 才发车；命中 textarea 的回合交卷后残留文本，后续回合 20s 超时连锁）。修复三件：①INPUT_CANDIDATES 挂 `div.ProseMirror[placeholder="询问 ChatGPT"]` 属性锚（Canvas 编辑器 placeholder="开始写作"，结构性不误中；placeholder 是真实 DOM 属性非 CSS 伪元素）；②textarea 兜底殿后保留（冷加载早期最后退路）；③骨架新增 `clearHiddenTextareaOnReply` 旗标——交卷成功三收口统一清隐藏 textarea 残留（可见的不碰）。生效条件：**刷新 ChatGPT 标签页**（内容脚本注入）。Canvas 禁区防线（10-14 j2736）不受影响：placeholder 锚不认"开始写作"，裸 contenteditable 候选依然除名。
+
 ## 已知边界与挂账
 
 - **发送姿势已定型（2026-10-01 job 2670 真页实测）**：写输入框（execCommand，豆包同款 ProseMirror 路线）+ Enter 真页发送成功（772 字进、输入框清空、生成启动三要素齐）。
@@ -56,4 +60,5 @@
 - 会话 id 只实证过 `/c/` 路径下的连字符 UUID；ChatGPT 的 GPTs/Canvas 等产品线页面若也能当演员，id 形态另取证。
 - 上游若把补全从 `/backend-api/f/conversation` 挪走：正式 inject.js 的 api 探针（`/backend-api/` 逐条上报）还开着，服务日志一眼见新接口。
 - 模型限额（如 image_gen/reason 用尽）由页面自管，与座席无涉；流被限额打断时收话为空、报错里见页面盘点。
+- **composer 锚点脆弱性（2026-10-20 教训入册）**：ChatGPT 已两次摘锚（早年的 textarea → #prompt-textarea → 裸 ProseMirror+placeholder）。再失效时先看服务日志「输入框仍未就绪+盘点」——盘点里 placeholder 就是新锚素材；改锚前先验证 Canvas 编辑器不会误中（盘点双编辑器形态见 10-14 j2736）。
 - **Canvas（写作面板）是输入框禁区（2026-10-14 j2736 实案定谳）**：Canvas 文档编辑器也是裸 contenteditable DIV，DOM 序在 composer 之前——裸 contenteditable / role=textbox 候选在面板开启时被它抢中，派工全文被整段灌进写作文档（页面即时上报 `/backend-api/conversation/message/writing-blocks`），发送钮候选全无、15s 重试循环反复重写画布。INPUT_CANDIDATES 已除名全部裸可编辑候选（一律作用域进 composer：id 锚 / form[class*=composer] / textarea）；画布开着且 composer 缺席时发送响亮失败（waitForInput 超时盘点会拍下画布编辑器真身），关掉写作面板即恢复投递，绝不碰写作文档。画布模式 composer 的精确锚（若存在）待下轮真页取证转正。

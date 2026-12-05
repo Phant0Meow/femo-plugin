@@ -680,6 +680,22 @@ class FEMORunner:
         # 调试：打印所有发往前端的事件
         #print(f"[EMIT] {event_type}: {json.dumps(data, ensure_ascii=False, default=str) if data else '{}'}")
 
+        # 【事件流台账 2026-10-20】引擎每一拍 emit 都落盘（只跳过 ai_token/
+        # context_ready 两类高频）——「页面卡已寄出」取证第一问：human_wait /
+        # human_done 到底发没发、带没带 wait_key，看 user_data/debug-event-flow.log。
+        if event_type not in ('ai_token', 'context_ready'):
+            try:
+                import os as _os
+                import datetime as _dt
+                _dk = {k: data.get(k) for k in ('wait_key', 'node_name', 'node', 'job_id')
+                       if isinstance(data, dict) and data.get(k) is not None}
+                with open(_os.path.join(_os.environ.get('FEMO_DATA_DIR') or 'user_data',
+                                        'debug-event-flow.log'), 'a', encoding='utf-8') as _f:
+                    _f.write(f"[{_dt.datetime.now().isoformat()}] [engine] emit {event_type}"
+                             + (f" {_dk}" if _dk else '') + "\n")
+            except Exception:
+                pass
+
         if self._event_callback:
             self._event_callback(event_type, data or {})
 

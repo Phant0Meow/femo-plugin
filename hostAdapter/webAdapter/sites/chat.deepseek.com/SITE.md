@@ -49,6 +49,12 @@ DeepSeek 改版要跟着更新；**哈希类名（如 `fbb737a4`）勿锚**。
   - 新格式（现行）：片段开张帧 `{"p":"response/fragments","o":"APPEND","v":[{type:"THINK"|"RESPONSE","content":"…"}]}`，其后 `{"p":"response/fragments/-1/content","v":"…"}` 归当前片段类型的桶。
   - 结束帧：`{"p":"response/status","v":"FINISHED"}`（流 close/loadend 亦算结束）。
 - 收话以网络闸为准；「DOM 文本稳定几秒」只是网络闸缺席时的降级（超长思考可能误判，已知边界）。
+- **交卷尾注（2026-10-20 实证，j2740）**：服务端把「本回答由 AI 生成，内容仅供参考，
+  请仔细甄别」直接追加在正文流末尾（网络闸收话的正文尾巴就是它，非 DOM 兜底混入）
+  ——content.js 的 `sanitizeReply` 交卷净化负责剥掉（末尾锚定：只剥结尾的声明连
+  前导空行，正文里讨论这句话的不动；纯尾注=空走既有空回复降级）。座席骨架三个
+  收口（FINISHED 直报/轮询收话/领养收割）交卷前统一过手；回归锁
+  tests/deepseek-sanitize.test.mjs。
 
 ### 改版取证法（上游换了格式/元件时）
 
@@ -71,6 +77,7 @@ DeepSeek 改版要跟着更新；**哈希类名（如 `fbb737a4`）勿锚**。
 | 会话 id 正则 | `site.mjs`（SESSION_PATH_RE） | `content.js`（经典脚本进不了 ESM，内嵌一份） |
 | 会话引用拼拆 | `site.mjs`（sessionRef/parseSessionRef） | `extension/seat-agent-core.js`（2026-09-29 机器骨架收编后的正身；content.js 经 PAGE_SCRIPTS 首位注入交接） |
 | 会话名提取 | `content.js`（parseSessionTitle——站点私有的名字规则） | 本文档表格 |
+| 交卷尾注剥除 | `content.js`（sanitizeReply/REPLY_TRAILER_RE——站点私有的净化规则） | tests/deepseek-sanitize.test.mjs |
 | 接口路径/流格式 | `inject.js` | `site.mjs`（COMPLETION_PATH，给未来服务侧消费留口） |
 | DOM 锚点/发送姿势 | `content.js` | 本文档表格 |
 

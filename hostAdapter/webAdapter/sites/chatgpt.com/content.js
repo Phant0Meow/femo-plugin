@@ -50,7 +50,20 @@ globalThis.__femoSeatInjected = chrome.runtime.id;
 const INPUT_CANDIDATES = [
   '#prompt-textarea',
   'form[class*="composer"] [contenteditable="true"]',
-  'textarea',
+  // 2026-10-20/21 实证（j2740 _47/_63/_71，service.log）：上游 2026-10-09 前后
+  // 改版——#prompt-textarea id 消失，composer 本体变成裸 ProseMirror DIV（占位
+  // 文案"询问 ChatGPT"），旧三条候选全落空 → 席位被误判休眠 → 每回合 30s 静默
+  // reload（10-15 起 98 次 / 10-20 起 52 次）。挂属性锚：ChatGPT 站内只此一家
+  // 措辞，Canvas 编辑器（占位文案"开始写作"，10-14 j2736 盘点实证）结构性
+  // 不会误中。_71 教训：盘点仪表此前把 placeholder 与 aria-label 混报成一个
+  // 字段，属性真身未判别——两种属性都钉（双锚），仪表已改区分来源（ph:/aria:）。
+  'div.ProseMirror[placeholder="询问 ChatGPT"]',
+  'div.ProseMirror[aria-label="询问 ChatGPT"]',
+  // 【textarea 兜底除名（2026-10-21 17:5x 实案定谳）】隐藏 textarea #pending-
+  // conversation-input 在冷加载头 20s 是页上唯一"可用"的输入元素——候选扫描
+  // 每拍必先撞它，原生 setter 写入 React 状态不认账（发送钮 disabled），白写
+  // 一轮还污染回合账；aria 锚的 ProseMirror 实测 ~22s 才可用，由 inputWaitMs
+  // =45s 全等覆盖，不再需要它殿后。
 ];
 
 /** 发送钮候选：composer 提交钮类名（真页按钮快照实证）打头，常见特征兜底。 */
@@ -93,6 +106,16 @@ FemoSeatCore.createSeatAgent({
   sendCandidates: SEND_CANDIDATES,
   domReplySelector: REPLY_SELECTOR,  // 领养收尾的 DOM 全文（历史渲染的完整回复）
   domBusySelector: BUSY_SELECTOR,    // 生成中指示（发送钮变身的 stop 钮）
+  writeMode: 'paste',                // 2026-10-21 17:5x 实案：execCommand 写入后发送钮 disabled（状态
+  //   管线不认账——千问 2026-10-03 同款签名「字进得了框、状态不认账、发送钮
+  //   永远灰」）。改走 paste 事件管线：ProseMirror 原生吃粘贴，状态同步、钮亮。
+  inputWaitMs: 45_000,               // 冷加载 ProseMirror ~22s 才可用（textarea 除名后全等它），20s 等不起
+  rev: '20261021c-composer-paste', // 版本指纹：上线日志打「站点包版本」——改码后此行不变=浏览器缓存旧码
+  clearHiddenTextareaOnReply: true,  // 2026-10-20：textarea 兜底命中 #pending-conversation-input
+  //   发车后，写入的文本会残留在框里（React 状态不认原生 setter+input 写入，
+  //   发送靠占位文本进 DOM 序触发）——下一回合 findInput 逐候选扫描会先撞见
+  //   非空 textarea，把 composer 已就绪的回合拖到 20s 超时（j2740 _47 后 11 轮
+  //   连发实锤）。交卷成功后清场，旗标开给骨架。
   sendFailNote: '发送失败：输入框未清空且未见生成启动（发送姿势待定型——盘点见日志）',
   noReplyNote: '回复已结束但网络闸没有收到正文（流格式变了？照 SITE.md 取证法复查）',
   logTitleCalibration: true,

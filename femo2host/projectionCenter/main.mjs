@@ -8,7 +8,7 @@
  */
 import { S, WIN_BYTES, PAINT_BYTES } from './state.mjs';
 import { render } from './render.mjs';
-import { applyWaiting, applyInputResult, updateComposer } from './composer.mjs';
+import { applyWaiting, applyInputResult, updateComposer, flushBusy, restSyncSeats } from './composer.mjs';
 import { dbgLocal, dbgAppend, dbgSetItems, dbgClearAll, dbgReconnectRefresh } from './debug-panel.mjs';
 import { startSessions, applySessionsPayload } from './sessions.mjs';
 import { subscribeCurrent, requestJobs, requestViews, requestRange, refreshViewsSoon, applyJobs, applyViews, updateJobMeta, loadChronicaView } from './panels.mjs';
@@ -85,7 +85,12 @@ function heartbeat() {
     teardownAndReconnect('心跳 ' + pendingPolls + ' 问无回音：连接失活，拆线重连');
     return;
   }
+  // 【台账 2026-10-20 二波】心跳带着欠账在走=上一问还没回——半死管道的
+  // 第一信号，响亮记下（定时器活着本身也是一条真相：冻结论排除）。
+  if (pendingPolls > 0)
+    dbgLocal('心跳：上一问还没回（欠 ' + pendingPolls + '，线 ' + ws.readyState + '）');
   sendPoll();   // 问询即探活：应答一到，pendingPolls 清零
+  restSyncSeats();   // 【双通道 2026-10-21】触屏心跳拍带 REST 席位对账（下行黑洞自愈）
 }
 
 function initHeartbeat() {
@@ -96,6 +101,16 @@ function initHeartbeat() {
   // 归期太宽，恢复要确定，不靠竞态运气。
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
+    dbgLocal('回前台：pending=' + pendingPolls +
+             ' 线=' + (S.ws ? S.ws.readyState : 'null') +
+             '（冻结期间定时器停没停，这一行见分晓）');   // 【台账 2026-10-20 二波】
+    if ((navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window) {
+      // 【手机端根治 2026-10-20】触屏设备回前台一律换新线：锁屏/切后台=
+      // JS 冻结+无线电打盹，旧线十有八九半死（出站假活、进向黑洞，j2740
+      // _47 实锤）。探活赌 4s 不值得——新线快照幂等重同步，代价几 KB。
+      teardownAndReconnect('回前台（触屏）：直接换新线，不给半死连接机会');
+      return;
+    }
     if (!S.ws || S.ws.readyState !== 1) return;
     if (pendingPolls > 0) {
       teardownAndReconnect('回到前台：欠着 ' + pendingPolls + ' 问无回音，判死重连');
@@ -524,6 +539,7 @@ function connect() {
     const idmsg = identitySyncMsg();
     if (idmsg && S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(idmsg));
     dbgReconnectRefresh();   // 浮层开着时重连补历史
+    flushBusy();   // 在途稿补发（2026-10-20）：半死链路上没出门的帧，新线上重寄
   };
   S.ws.onmessage = (ev) => {
     pendingPolls = 0;   // 任何帧都是回音（解不动的帧也算链路活着）
@@ -542,6 +558,7 @@ function connect() {
       S.snapSeen = true;
       dbgLocal('快照 ← Job=' + (j.job == null ? '无' : 'j' + j.job) +
                ' 视角=' + (j.view || '?') + ' 行=' + (j.rows ? j.rows.length : 0) +
+               ' 席=' + ((j.waiting && j.waiting.length) || 0) +
                (j.session ? ' 账本=' + j.session : ''));
       S.currentJobId = j.job; if (j.view) S.currentView = j.view;
       if (Array.isArray(j.hosts)) S.knownHosts = j.hosts.slice();
@@ -624,7 +641,10 @@ function connect() {
     if (j.kind === 'section') refreshViewsSoon();   // 新段落=可能有新角色：刷新视角清单
     render();
   };
-  S.ws.onclose = () => { setConn(false, '断开，重连中…'); retry(); };
+  S.ws.onclose = (ev) => {
+    dbgLocal('WS 断开 ← code=' + (ev && ev.code) + ' clean=' + !!(ev && ev.wasClean));   // 【台账 2026-10-20】半死链路取证
+    setConn(false, '断开，重连中…'); retry();
+  };
   S.ws.onerror = () => { try { S.ws.close(); } catch (e) {} };
 }
 function retry() { setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 5000); }

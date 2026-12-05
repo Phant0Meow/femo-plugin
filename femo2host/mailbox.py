@@ -417,6 +417,8 @@ def drain_outgoing(host, only_job_ids=None, all_hosts=False):
                 out.append(dict(x))
         if out:
             _save(box)
+    if out:
+        _mlog(f"drain host={host} n={len(out)} refs={[x.get('ref') for x in out]} total_after={len(box['letters'])}")
     return out
 
 
@@ -432,6 +434,26 @@ def pending_out_by_ref(ref):
         box = _load()
         for x in box['letters']:
             if x['status'] in ('pending', 'delivered') and x['action'] == 'send' \
+                    and x.get('ref') == ref:
+                _mlog(f"pending_out_by_ref HIT ref={ref} id={x['id']} status={x['status']}")
+                return x['id']
+    _mlog(f"pending_out_by_ref none ref={ref} total={len(box['letters'])}")
+    return None
+
+
+
+
+def consumed_ref_id(ref):
+    """已清账查询（2026-10-20 回执补投配套）：同 ref 的信已被引擎真正吃掉
+    （consumed）→ 返回信 id，否则 None。human_input 对这种迟到重发回
+    200-consumed（页面据此就地清稿亮「已收账」），不再 409 mismatch 吓人
+    ——信明明上了墙，页面却显示「寄出失败」。只查不改，锁内快照。"""
+    if not ref:
+        return None
+    with _locked():
+        box = _load()
+        for x in box['letters']:
+            if x['status'] == 'consumed' and x['action'] == 'send' \
                     and x.get('ref') == ref:
                 return x['id']
     return None
@@ -449,15 +471,32 @@ def mark_delivered(letter_id, via):
     return False
 
 
+def _mlog(msg):
+    """【台账 2026-10-20 二波】信柜关键动作落盘（幂等闸/收账/死信/重投）——
+    读-改-写失更新（并发覆盖）取证用。文件=user_data/debug-mailbox-ops.log。"""
+    try:
+        import os as _os
+        import datetime as _dt
+        with open(_os.path.join(_os.path.dirname(MAILBOX_FILE),
+                                'debug-mailbox-ops.log'), 'a', encoding='utf-8') as _f:
+            _f.write(f"[{_dt.datetime.now().isoformat()}] pid={_os.getpid()} {msg}\n")
+    except Exception:
+        pass
+
+
 def mark_consumed(letter_id):
     """远端清账：寄出的信被远端真正吃掉（台词入台账）后记账。"""
+    _mlog(f"mark_consumed enter id={letter_id}")
     with _locked():
         box = _load()
         for x in box['letters']:
             if x['id'] == letter_id:
                 x['status'] = 'consumed'
                 _save(box)
+                _mlog(f"mark_consumed OK id={letter_id} total={len(box['letters'])}")
                 return True
+    _mlog(f"mark_consumed MISS id={letter_id} total={len(box['letters'])}"
+          f" ids_tail={[x.get('id') for x in box['letters'][-5:]]}")
     return False
 
 

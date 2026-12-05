@@ -207,7 +207,7 @@ else:
 
 ZONES = ('inplay', 'outside', 'meta')
 PROTO_VERSION = 1     # 行协议版本：破坏性变更才 +1（见 docs/Specs/投影中心行协议.md；新增字段不升版）
-HUB_REV = '2026-09-25a-hub-unify'  # 代码修订号（不动协议）：排障时「跑的是哪一版」
+HUB_REV = '2026-10-20a-consumed-ack'  # 代码修订号（不动协议）：排障时「跑的是哪一版」
                                      # 以 /diag 的 rev 为准——桥是 python 进程，改了
                                      # 文件不重启就还是旧码，别拿眼神判断。
 _SUB_Q_MAX = 500      # 单订阅投递队列上限：满即断连（消费端卡死防线，重连有快照）
@@ -834,6 +834,36 @@ def _seg_base_gen(seg):
         return seg[:i], int(seg[i + 2:])
     return seg, 1
 
+
+def _qput_logged(sub, payload, tag):
+    """【台账 2026-10-20 二波】入订阅队列带留痕：满=丢，台账响亮记一笔
+    （_Sub 类注释吹的「满即断连」实际全仓都是静默 pass——这里先把丢的
+    一拍抓出来，断连策略另案）。返回是否入队成功。"""
+    try:
+        sub.q.put_nowait(payload)
+        return True
+    except queue.Full:
+        _flowlog(f"[hub] QUEUE FULL dropped tag={tag}"
+                 f" view={getattr(sub, 'view', '?')} user={getattr(sub, 'user', '?')}", None)
+        return False
+
+
+def _flowlog(msg, self=None):
+    """【事件流台账 2026-10-20】hub 侧事件流台账（等待镜相关键拍）：追加一行到
+    user_data/debug-event-flow.log（引擎/桥/hub 三段同文件对时序）。目录取
+    FEMO_DATA_DIR，缺省用 hub.dir_path 的父目录（user_data/projection 的上一级，
+    与引擎/桥台账同目录）。失败静默——台账绝不挡正事。"""
+    try:
+        import os as _os
+        import datetime as _dt
+        base = _os.environ.get('FEMO_DATA_DIR')
+        if not base:
+            _dp = getattr(self, 'dir_path', '') if self is not None else ''
+            base = _os.path.dirname(str(_dp)) if _dp else 'user_data'
+        with open(_os.path.join(base, 'debug-event-flow.log'), 'a', encoding='utf-8') as _f:
+            _f.write(f"[{_dt.datetime.now().isoformat()}] {msg}\n")
+    except Exception:
+        pass
 
 class _JobBook:
     """一本总账：内存行 + src_seq 幂等索引 + 追加式落盘。懒加载（冷唤醒种子）。
@@ -4063,7 +4093,10 @@ class ProjectionHub:
         """本订阅的 ctrl:waiting 帧（透镜过滤；持锁调用）。set_waiting /
         refresh_waiting_users / 身份改签重推共用一份——每订阅者现算，不再
         全场无差别广播同一份。"""
-        return json.dumps({'ctrl': 'waiting', 'waiting': self._waiting_for_sub(sub)},
+        _seats = self._waiting_for_sub(sub)
+        _flowlog(f"[hub] waiting-frame → view={getattr(sub, 'view', '?')}"
+                 f" user={getattr(sub, 'user', '?')} seats={len(_seats)}", self)
+        return json.dumps({'ctrl': 'waiting', 'waiting': _seats},
                           ensure_ascii=False)
 
     def _row_heartbeat_gate(self, view, row, viewer_user) -> bool:
@@ -4188,6 +4221,8 @@ class ProjectionHub:
             for wk, seat in prev.items():
                 if wk not in self._waiting:
                     self._reemit_seg_for_seat(seat)
+            _flowlog(f"[hub] set_waiting prev={sorted(prev)} now={sorted(self._waiting)}"
+                     f" subs={len(self._subs)}", self)
 
     def _reemit_seg_for_seat(self, seat: dict) -> None:
         """席位离册后的显示收尾（2026-10-03，见 set_waiting 块注）：该席段行重播
@@ -4250,14 +4285,31 @@ class ProjectionHub:
         if not text.strip() and not clean_vars:
             return 400, {'ok': False, 'wait_key': _wk,
                          'error': 'text or variables required'}
+        _flowlog(f"[hub] human_input enter wk={_wk} text_len={len(text)}"
+                 f" vars={sorted(clean_vars)}", self)
         with self._lock:
             seat = self._waiting.get(str(wait_key)) if wait_key else None
             w = dict(seat) if seat else None
             empty = not self._waiting
         if not w:
+            # 迟到重发×已消费（2026-10-20）：等待镜像没了（收麦 empty 或换键 mismatch
+            # 都可能），但同 ref 的信已 consumed=内容真上了墙。旧口径一律 409，
+            # 页面显「寄出失败」实际早已收账——第二个吓人源（j2738 实锤）。回
+            # 200-consumed，页面据此就地清稿报喜，重发巡检同步收工。检查必须在
+            # empty/mismatch 两个 409 之前：收麦后等待表整体是空的。
+            _consumed_fn = getattr(self._mailbox, 'consumed_ref_id', None) \
+                if self._mailbox is not None else None
+            if _consumed_fn is not None:
+                _cid = _consumed_fn(str(wait_key))
+                if _cid is not None:
+                    _flowlog(f"[hub] human_input consumed-replay wk={_wk} letter={_cid}", self)
+                    return 200, {'ok': True, 'posted': False, 'consumed': True,
+                                 'wait_key': _wk, 'letter_id': _cid}
             if empty:
+                _flowlog(f"[hub] human_input 409-empty wk={_wk}", self)
                 return 409, {'ok': False, 'wait_key': _wk,
                              'error': 'engine is not waiting for human input'}
+            _flowlog(f"[hub] human_input 409-mismatch wk={_wk}", self)
             return 409, {'ok': False, 'wait_key': _wk,
                          'error': 'wait_key mismatch (stale input?)'}
         # 交卷闸（刀F）：席位有主才闸——设备的登记 user 必须就是席位 user。
@@ -4286,6 +4338,7 @@ class ProjectionHub:
         if dup_fn is not None:
             dup = dup_fn(str(wait_key))
             if dup is not None:
+                _flowlog(f"[hub] human_input dedup wk={_wk} letter={dup}", self)
                 return 200, {'ok': True, 'posted': False, 'dedup': True,
                              'wait_key': _wk, 'letter_id': dup}
         body_payload = {'chat_text': text}
@@ -4315,6 +4368,7 @@ class ProjectionHub:
             actor=_actor, user=_user)
         # wait_key 随回执（2026-10-02 复数化）：多席并发时投影页按它把受理/失败
         # 落到对应席位，不再只认「当前那一席」（各失败分支同款，见上）。
+        _flowlog(f"[hub] human_input posted wk={_wk} job={w.get('job_id')} host={target}", self)
         return 200, {'ok': True, 'posted': True, 'wait_key': _wk,
                      'letter_id': letter.get('id')}
 
@@ -4652,6 +4706,7 @@ class _WS:
 
 def _ws_writer(ws: _WS, sub: _Sub):
     """单写线程：按序吐队列；15s 无消息发 ws ping 当心跳兼探活。"""
+    _n_sent = 0
     while ws.alive:
         try:
             msg = sub.q.get(timeout=15)
@@ -4659,14 +4714,27 @@ def _ws_writer(ws: _WS, sub: _Sub):
             try:
                 ws.send_ping()
             except OSError:
+                _flowlog(f"[hub] ws_writer ping-OSError view={getattr(sub, 'view', '?')}"
+                         f" sent_total={_n_sent}", None)
                 break
             continue
         if msg is None:
             break
         try:
             ws.send_text(msg)
+            _n_sent += 1
+            # 【台账 2026-10-20 二波】只记关键帧的「真发出」：回执/等待帧/快照。
+            if isinstance(msg, str) and ('human-input-result' in msg or '"ctrl": "waiting"' in msg
+                                         or '"ctrl":"waiting"' in msg):
+                _flowlog(f"[hub] ws_writer SENT view={getattr(sub, 'view', '?')}"
+                         f" user={getattr(sub, 'user', '?')} bytes={len(msg)}"
+                         f" head={msg[:80]}", None)
         except OSError:
+            _flowlog(f"[hub] ws_writer send-OSError view={getattr(sub, 'view', '?')}"
+                     f" sent_total={_n_sent} dropped_head={(msg or '')[:80]!r}", None)
             break
+    _flowlog(f"[hub] ws_writer EXIT view={getattr(sub, 'view', '?')}"
+             f" user={getattr(sub, 'user', '?')} sent_total={_n_sent}", None)
     ws.alive = False
 
 
@@ -4739,10 +4807,13 @@ class _HubHandler(BaseHTTPRequestHandler):
                 ln = int(self.headers.get('Content-Length') or 0)
                 body = self.rfile.read(ln) if ln else b'{}'
                 req = json.loads(body.decode('utf-8'))
+                _t0 = time.perf_counter()   # 2026-10-20 受理耗时
                 code, out = hub.human_input(req.get('wait_key'), req.get('text'),
                                             req.get('variables'),
                                             actor=req.get('actor'),
                                             device_id=req.get('device_id'))
+                sys.stderr.write('[http] human-input wait_key=%s code=%s 耗时=%.1fms\n'
+                             % (req.get('wait_key'), code, (time.perf_counter() - _t0) * 1000.0))   # 2026-10-20 带耗时
                 self._json(code, out)
                 return
             if path == '/api/user-login':
@@ -5405,18 +5476,18 @@ class _HubHandler(BaseHTTPRequestHandler):
         elif isinstance(msg, dict) and msg.get('ctrl') == 'human-input':
             # 投影页人类席交卷（WS 单通道：file:// 直开的页面 fetch 全废，
             # 与 jobs/views 同理——页面从任何地方打开都完整可用）。
+            _t0 = time.perf_counter()   # 受理耗时（2026-10-20：诊断留痕必须带耗时）
             sys.stderr.write('[ws] human-input 帧到达 wait_key=%s user=%s\n'   # 2026-10-14 诊断留痕
                              % (msg.get('wait_key'), getattr(sub, 'user', '')))
             code, out = hub.human_input(msg.get('wait_key'), msg.get('text'),
                                         msg.get('variables'),
                                         actor=msg.get('actor'),
                                         device_id=msg.get('device_id'))
-            try:
-                sub.q.put_nowait(json.dumps(
-                    {'ctrl': 'human-input-result', 'code': code, **out},
-                    ensure_ascii=False))
-            except queue.Full:
-                pass
+            _qput_logged(sub, json.dumps(
+                {'ctrl': 'human-input-result', 'code': code, **out},
+                ensure_ascii=False), 'human-input-result wk=' + str(msg.get('wait_key')))
+            sys.stderr.write('[ws] human-input 受理完 wait_key=%s code=%s 耗时=%.1fms\n'
+                             % (msg.get('wait_key'), code, (time.perf_counter() - _t0) * 1000.0))   # 2026-10-20 带耗时
         elif isinstance(msg, dict) and msg.get('ctrl') == 'user-login':
             # 设备登记随线上报（2026-10-11 刀F）：登录门放行后与每次（重）连各报
             # 一次——last_seen 随重连新鲜，hub 重启后账本由设备重连自动续上。
@@ -9251,7 +9322,7 @@ def _selftest():
     assert wclr['ctrl'] == 'waiting' and wclr['waiting'] == [], wclr   # 收麦广播（空清单=全视角熄输入框）
     _ws_send(ci, {'ctrl': 'human-input', 'wait_key': 'wI1', 'text': '迟到的信'})
     resi = _ws_read_msg(rfi)
-    assert resi['ctrl'] == 'human-input-result' and resi['ok'] is False, resi
+    assert resi['ctrl'] == 'human-input-result' and resi['ok'] is False, resi   # 真信柜下同 ref 已 consumed → 200-consumed 分支见 test_human_input_consumed_replay
     # ── 逐帧护栏（2026-10-08）：一帧的差事撞锁只该这一帧哑火，连接保住 ──
     # 旧法 except 罩到 recv 整循环，一帧撞机器锁就静默拆线——这里把 jobs
     # 拧成必炸，哑火一帧后复原，下一帧必须有回音（线还活着）。

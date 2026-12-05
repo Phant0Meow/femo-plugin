@@ -34,6 +34,36 @@ function syncDrafts() {
     const wk = String(seat.wait_key || '');
     if (!wk) continue;
     live.add(wk);
+  }
+  // 【手机端抢救 2026-10-20】席位消失（引擎 3600s 超时放行/收麦/清场/重启）
+  // 时，有内容的草稿不再静默销毁——按节点名暂存（j2740 _47 实锤：手机半死
+  // 链路 65 分钟送不出去，席位超时关闭，92 个字人间蒸发）。同节点新席位
+  // 出现时自动搬回（预填不自动寄出，人确认后再寄）。
+  if (!S.draftSalvage) S.draftSalvage = {};
+  const salvageOne = (wk, text, vars, from) => {
+    const hasText = !!(text && text.trim());
+    const hasVars = !!(vars && Object.keys(vars).some(k => String(vars[k] || '').trim()));
+    if (!hasText && !hasVars) return;
+    const m = String(wk).match(/human_(.*)_\d+$/);
+    const node = m ? m[1] : String(wk);
+    if (S.draftSalvage[node]) return;   // 已有更新的暂存不覆盖
+    S.draftSalvage[node] = { text: text || '', vars: { ...(vars || {}) },
+                             at: Date.now(), wk };
+    dbgLocal('抢救未送达草稿 ← ' + node + '（' + (text || '').length + ' 字，' + from + '）');
+  };
+  for (const wk of Object.keys(S.ihumanDrafts)) {
+    if (live.has(wk)) continue;
+    const d = S.ihumanDrafts[wk];
+    salvageOne(wk, d.text, d.vars, '内存');
+  }
+  for (const wk of Object.keys(draftStore)) {   // 刷新后的新页面：内存空，孤儿稿只在镜像里
+    if (live.has(wk)) continue;
+    const s = draftStore[wk];
+    if (s) salvageOne(wk, s.text, s.vars, '镜像');
+  }
+  for (const seat of S.waitingSeats) {
+    const wk = String(seat.wait_key || '');
+    if (!wk) continue;
     if (!S.ihumanDrafts[wk]) {
       S.ihumanDrafts[wk] = { wk, expanded: false, text: '', varsOpen: false,
                              vars: {}, err: '', busy: false, _focus: false,
@@ -44,6 +74,22 @@ function syncDrafts() {
         if (saved.vars && typeof saved.vars === 'object' && !Array.isArray(saved.vars)) {
           S.ihumanDrafts[wk].vars = { ...saved.vars };
         }
+      }
+      // 抢救回填：同节点上一席的未送达草稿
+      const salv = S.draftSalvage[String(seat.node || '')];
+      if (salv && ((salv.text && salv.text.trim()) ||
+                   Object.keys(salv.vars || {}).some(k => String(salv.vars[k] || '').trim()))) {
+        S.ihumanDrafts[wk].text = salv.text;
+        S.ihumanDrafts[wk].vars = { ...(salv.vars || {}) };
+        S.ihumanDrafts[wk].expanded = true;
+        S.ihumanDrafts[wk].err = '上一席的发言没送出去（席位已关），文字搬来了——确认后重新寄出';
+        if (draftStore[wk]) {
+          draftStore[wk].text = salv.text;
+          draftStore[wk].vars = { ...(salv.vars || {}) };
+        }
+        delete S.draftSalvage[String(seat.node || '')];
+        dbgLocal('未送达草稿搬回新席位 ← ' + wk);
+        persistDrafts();
       }
     }
   }
@@ -75,23 +121,102 @@ function draftOf(target) {
 
 // ── 寄出帧重发（2026-10-08）────────────────────────────────────────────
 // 页面→hub 一跳此前零冗余：帧在 hub 慢活（心跳全城扫描等）后面排队、或连接
-// 被静默拆掉时，信不进柜、席位永久卡「已寄出」。现按回执判据重发：发出 2s
-// 没等到 human-input-result 就重发同一帧（至多 5 次），线没开就等下一拍——
-// 重连后自动补发。重发的安全性由 hub 幂等闸兜底（同 wait_key 在柜未捞的信
-// 不叠第二封，mailbox.pending_out_by_ref）。到顶仍无回执=响亮解锁还稿可手发。
+// 被静默拆掉时，信不进柜、席位永久卡「已寄出」。现按回执判据重发：发出后
+// 按指数退避序列重发同一帧（2s/4s/8s/15s/30s/45s 共 6 次，总窗 ~104s），
+// 线没开就等下一拍——重连后 flushBusy() 当场补发（main onopen 调用）。
+// 2026-10-20 放宽：旧 2s×5 共 12s 在手机半死链路上几乎必还稿（帧进了浏览器
+// 内核缓冲没出门，send() 不报错），用户感知「引擎不收」；退避给链路自愈留
+// 时间。重发的安全性由 hub 幂等闸兜底（同 wait_key 在柜未捞的信不叠第二封，
+// mailbox.pending_out_by_ref）。到顶仍无回执=响亮解锁还稿可手发。
 const SEND_ACK_MS = 2000;
-const SEND_RETRY_MAX = 5;
+const SEND_BACKOFF = [2000, 4000, 8000, 15000, 30000, 45000];
+const SEND_RETRY_MAX = SEND_BACKOFF.length;   // 6 次，总窗约 104s（2026-10-20 放宽，原 2s×5 共 12s）
 let sendWatch = null;
 
+const TOUCH = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;   // 【双通道 2026-10-21】
+const restBase = () => (location.host ? location.protocol + '//' + location.host : 'http://127.0.0.1:8790');
+function restAcked(wk) { return !!(S.restAcked && S.restAcked[wk]); }
+function restAck(wk) { if (!S.restAcked) S.restAcked = {}; S.restAcked[wk] = Date.now(); }
+
+// 【REST 兜底 2026-10-21 手机下行黑洞案】WS 下行半死时回执/席位帧收不到
+// （hub SENT 铁证在案）。HTTP 一问一答每次新连接，不怕长连接黑洞：交卷并发
+// 走 /api/human-input（hub 幂等闸同 ref 回 200 不叠信）；回执与 WS 共用
+// applyInputResult（_restDone 幂等，先到先得）。触屏设备常开，桌面不走。──
+async function restSubmit(seat, draft) {
+  try {
+    const c = HRC.composeHumanSubmission(draft.text, draft.vars);
+    if (c.error) return;
+    const t0 = Date.now();
+    const r = await fetch(restBase() + '/api/human-input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wait_key: seat.wait_key, text: c.text,
+                             variables: c.variables, device_id: myDeviceId() }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const out = await r.json().catch(() => null);
+    dbgLocal('REST 回执 ← ' + seat.wait_key + ' http=' + r.status +
+             ' rtt=' + (Date.now() - t0) + 'ms ' + (out ? ('ok=' + out.ok + (out.consumed ? ' consumed' : '') + (out.dedup ? ' dedup' : '')) : '（坏包）'));
+    if (out && (out.ok || out.consumed)) {
+      restAck(seat.wait_key);
+      applyInputResult({ wait_key: seat.wait_key, ok: true,
+                         consumed: !!out.consumed, dedup: !!out.dedup, via: 'rest' });
+    } else if (out) {
+      applyInputResult({ wait_key: seat.wait_key, ok: false,
+                         error: out.error || ('http ' + r.status) });
+    }
+  } catch (e) {
+    dbgLocal('REST 交卷失败 ← ' + seat.wait_key + '：' + (e && e.message ? e.message : e));
+  }
+}
+
+// REST 席位同步（心跳拍调，main.mjs）：拉快照里的 waiting 与本地对账，差异才动。
+export async function restSyncSeats() {
+  if (!TOUCH) return;
+  try {
+    const r = await fetch(restBase() + '/view?view=god', { signal: AbortSignal.timeout(6000) });
+    if (!r.ok) return;
+    const j = await r.json().catch(() => null);
+    if (!j || !Array.isArray(j.waiting)) return;
+    const cur = S.waitingSeats.map(x => x.wait_key).join('|');
+    const incoming = j.waiting.map(x => x.wait_key).join('|');
+    if (cur !== incoming) {
+      dbgLocal('REST 席位同步：' + (cur || '∅') + ' → ' + (incoming || '∅'));
+      applyWaiting(j.waiting);
+    }
+  } catch { /* hub 不可达：下一拍再来 */ }
+}
+
 function sendFrame(seat, draft) {
-  if (!S.ws || S.ws.readyState !== 1) return false;
+  if ((!S.ws || S.ws.readyState !== 1) && !TOUCH) {
+    dbgLocal('寄出搁浅（线没开）← ' + seat.wait_key +
+             ' readyState=' + (S.ws ? S.ws.readyState : 'null'));   // 【台账 2026-10-20】
+    return false;
+  }
+  if (TOUCH) {
+    // 【双通道 2026-10-21】触屏：REST 并发寄一份，hub 幂等闸兜底；WS 活着
+    // 只是早到几毫秒（回执幂等先到先得），WS 死了 REST 独扛——两条路到一条即达。
+    const wk = seat.wait_key;
+    if (!restAcked(wk)) restSubmit(seat, draft);
+    if (S.ws && S.ws.readyState === 1) {
+      const c = HRC.composeHumanSubmission(draft.text, draft.vars);
+      if (!c.error) {
+        S.ws.send(JSON.stringify({ ctrl: 'human-input', wait_key: wk,
+          text: c.text, variables: c.variables, device_id: myDeviceId() }));
+        dbgLocal('寄出(WS+REST) → ' + wk + '（第 ' + (draft._tries + 1) + ' 拍）');
+      }
+    } else {
+      dbgLocal('寄出(REST) → ' + wk + '（WS 线 ' + (S.ws ? S.ws.readyState : 'null') + '）');
+    }
+    return true;
+  }
   const c = HRC.composeHumanSubmission(draft.text, draft.vars);
   if (c.error) return false;
   // 结构化 variables 仍随信走——引擎直取路径不变；text 里是拼好 SET VARIABLE
   // 行的完整发言（显示与文本解析双保险，拼装在公共层）。device_id 随行（刀F）：
   // hub 按「设备的登记 user」对席位主对号，不是席位主人响亮拒收。
   S.ws.send(JSON.stringify({ ctrl: 'human-input', wait_key: seat.wait_key, text: c.text, variables: c.variables, device_id: myDeviceId() }));
-  dbgLocal('寄出 → ' + seat.wait_key + '（第 ' + (draft._tries + 1) + ' 次，ws=' + S.ws.readyState + '）');   // 2026-10-14 诊断留痕
+  dbgLocal('寄出 → ' + seat.wait_key + '（第 ' + (draft._tries + 1) + ' 次，ws=' + S.ws.readyState + '，t=' + new Date().toISOString().slice(11, 23) + '）');   // 2026-10-20 带时刻
   return true;
 }
 
@@ -106,12 +231,13 @@ function ensureSendWatch() {
       pending = true;
       const seat = S.waitingSeats.find(x => x.wait_key === wk);
       if (!seat) continue;                       // 席位已撤：对账清场，不替它发
-      if (d._ackAt && now - d._ackAt < SEND_ACK_MS) continue;   // 回执未逾期
+      const _backoff = SEND_BACKOFF[Math.min(Math.max(d._tries, 1), SEND_BACKOFF.length) - 1] || SEND_ACK_MS;
+      if (d._ackAt && now - d._ackAt < _backoff) continue;   // 回执未逾期（按次退避）
       if (d._tries >= SEND_RETRY_MAX) {          // 到顶：响亮还稿（正文保留可手发）
         d.busy = false;
         d._ackAt = 0;
         d.expanded = true;
-        d.err = '重发 ' + SEND_RETRY_MAX + ' 次没等到回执，先还给你（可再点寄出）';
+        d.err = '链路不稳：重发 ' + SEND_RETRY_MAX + ' 次都没等到回执，先还给你。等几秒再点寄出（若刚刷新/重连过，多半一发就到）';
         dirty = true;
         continue;
       }
@@ -123,6 +249,23 @@ function ensureSendWatch() {
     if (dirty) render();
     if (!pending && sendWatch) { clearInterval(sendWatch); sendWatch = null; }
   }, 1000);
+}
+
+// 重连补发（2026-10-20）：main onopen 调用——凡 busy 未收账的稿子当场补发。
+// 半死链路上「已寄出」的帧可能根本没出门（浏览器 send() 进内核缓冲即成功，
+// 死管道上不报错）；重连=新线+新快照，此刻是唯一可靠的追赶拍，不等巡检拍
+// 慢悠悠轮到。与巡检双保险、幂等（hub 闸兜底）；_tries 记账与巡检同款。
+export function flushBusy() {
+  let n = 0;
+  for (const wk of Object.keys(S.ihumanDrafts)) {
+    const d = S.ihumanDrafts[wk];
+    if (!d.busy || d._tries >= SEND_RETRY_MAX) continue;
+    const seat = S.waitingSeats.find(x => x.wait_key === wk);
+    if (!seat) continue;                       // 席位已撤：对账清场，不替它发
+    if (sendFrame(seat, d)) { d._tries += 1; d._ackAt = Date.now(); n++; }
+  }
+  if (n) { ensureSendWatch(); dbgLocal('重连补发：' + n + ' 席在途稿已重寄'); }
+  return n;
 }
 
 function submitHumanText(seat, draft, raw) {
@@ -302,17 +445,26 @@ function ihumanSend(draft) {
 // 人类等待态（席位清单整发：SET 增改/收麦删/清场空表，hub 每拍推全量）。
 export function applyWaiting(list) {
   S.waitingSeats = Array.isArray(list) ? list : [];
+  // 【台账 2026-10-20】waiting 帧到达即留痕：hub 推没推、页面收没收，
+  // 与 hub 侧 waiting-frame 行对时序（没这行=帧没到页面）。
+  dbgLocal('等待席位 ← n=' + S.waitingSeats.length +
+           (S.waitingSeats.length ? '：' + S.waitingSeats.map(x => x.wait_key).join(', ')
+            : '（空表=收麦/清场）'));
   updateComposer(); return;
 }
 // 交卷回执（按 wait_key 落回原席）：受理=该席草稿功成身退、保持禁用等
 // human_done 收麦；拒绝=解锁就地报错可重试。
 export function applyInputResult(j) {
   const d = j && j.wait_key ? S.ihumanDrafts[String(j.wait_key)] : null;
-  dbgLocal('回执 ← ' + (j && j.wait_key) + ' ok=' + (j && j.ok) + (j && j.error ? (' ' + j.error) : '') + (d ? '' : '（无对应草稿席！）'));   // 2026-10-14 诊断留痕
+  const _rtt = (d && d._ackAt) ? (Date.now() - d._ackAt) : -1;   // 2026-10-20 寄出→回执毫秒（-1=无账可对）
+  dbgLocal('回执 ← ' + (j && j.wait_key) + (j && j.via === 'rest' ? '(REST)' : '(WS)') + ' ok=' + (j && j.ok) + ' rtt=' + _rtt + 'ms' + (j && j.consumed ? ' [consumed已收账]' : '') + (j && j.error ? (' ' + j.error) : '') + (d ? '' : '（无对应草稿席！）'));   // 2026-10-20 带耗时
   if (!d) return;
+  if (d._restDone) { dbgLocal('回执迟到/重复（双通道先到先得），忽略'); return; }   // 已收过账：另一通道的迟到回执（含失败）一律静默，不许在已清的席上盖幽灵错
+  if (j.ok) d._restDone = true;
   d._ackAt = 0;   // 回执到了（受理/拒绝都算）：重发巡检对这席收工
   d._tries = 0;
   if (j.ok) {
+    if (j.consumed) { d.err = '已收账（迟到回执补到：内容早已上墙，这条重发没白点）'; } else { d.err = ''; }   // consumed 报喜；普通受理清掉可能先到的失败残字（迟到失败回执不许在已清席上挂幽灵错）
     d.text = '';   // 已受理：就地草稿与赋值浮层功成身退（失败才保留重试）
     d.varsOpen = false;
     d.vars = {};
@@ -323,7 +475,10 @@ export function applyInputResult(j) {
     }
   } else {
     d.busy = false;   // 解锁可重试
-    d.err = '寄出失败：' + (j.error || '未知') + '（可重试）';
+    const _e = String(j.error || '未知');
+    d.err = _e.indexOf('mismatch') >= 0
+      ? '席位已关闭（引擎等太久已放行或剧情已推进）——这条没能送进去，文字已保留；新席位出现时会自动搬回'
+      : '寄出失败：' + _e + '（可重试）';
     d.expanded = true;
   }
   render();

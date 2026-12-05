@@ -3,6 +3,13 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Phant0Meow (jovielher)",
+    "url": "https://github.com/Phant0Meow"
+  },
+  "homepage": "https://github.com/Phant0Meow/femo-plugin#readme",
+  "bugs": "https://github.com/Phant0Meow/femo-plugin/issues",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

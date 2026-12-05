@@ -33,6 +33,9 @@
  *                          数秒」降级与 DOM 兜底收话——网络闸缺席的已知降级）
  *   sendFailNote/noReplyNote  两句失败文案（各家按取证状态自定）
  *   logTitleCalibration    上线时打一行会话名解析校准日志（标题剥尾巴的站开着）
+ *   sanitizeReply          交卷净化（可选；2026-10-20 deepseek 尾注实案）：站方
+ *                          机器追加的尾注/水印不算回答正文——三个收口（FINISHED
+ *                          直报/轮询收话/领养收割）交卷前统一过手，缺省原样放行
  */
 
 (() => {
@@ -268,7 +271,14 @@
           tag: el.tagName,
           id: el.id || undefined,
           cls: typeof el.className === 'string' ? el.className.slice(0, 90) : undefined,
-          placeholder: el.getAttribute?.('placeholder') || el.getAttribute?.('aria-label') || undefined,
+          placeholder: (() => {
+            // 来源判别（2026-10-21 _71 教训）：ph:=placeholder 属性，aria:=aria-label
+            // ——此前两种来源混报一个字段，属性锚取证无法判别真身。
+            const ph = el.getAttribute?.('placeholder');
+            if (ph) return `ph:${ph}`;
+            const aria = el.getAttribute?.('aria-label');
+            return aria ? `aria:${aria}` : undefined;
+          })(),
         })),
         iframes: document.querySelectorAll('iframe').length,
       };
@@ -338,6 +348,28 @@
       return (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) ? el.value : (el.textContent ?? '');
     }
 
+    /** 交卷后清理兜底 textarea（2026-10-20；站点旗标 clearHiddenTextareaOnReply）：
+     *  textarea 兜底候选命中站方隐藏 fallback（元素事实归站点包，见各站
+     *  content.js）时，原生 setter+input 写入的文本站方前端状态不认账——发送
+     *  靠占位文本进 DOM 序触发，但框里的骨架文本不清空；下一回合 findInput
+     *  逐候选扫描先撞见非空 textarea，把输入框已就绪的回合拖到 20s 超时
+     *  （实案与流行病学见 chatgpt.com/SITE.md 变更日志）。交卷成功后统一清场；
+     *  可见 textarea（真兜底命中的那种）不碰；清不动只留痕，绝不炸交卷。 */
+    function clearFallbackTextarea() {
+      if (!site.clearHiddenTextareaOnReply) return;
+      try {
+        for (const ta of document.querySelectorAll('textarea')) {
+          if (!ta.value) continue;
+          const r = ta.getBoundingClientRect();
+          if (r.width > 10 && r.height > 10) continue; // 可见 textarea 不碰
+          const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+          setter?.call(ta, '');
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          seatLog(`交卷后清理隐藏 textarea 残留 ${ta.value.length} 字`);
+        }
+      } catch { /* 清理是锦上添花 */ }
+    }
+
     /** 发送判定：输入框被清空，或本页开始新一轮生成（网络闸/DOM 任一）。 */
     async function waitSentCleared(deadlineMs) {
       const start = Date.now();
@@ -352,6 +384,13 @@
     }
 
     // ── ③ 收话 ──────────────────────────────────────────────────────────
+    /** 交卷净化（站点可选契约 site.sanitizeReply）：站方附加的尾注不算回答
+     *  正文。规则归站点包（哪家站附加了什么=那家的官网事实），骨架只提供统一
+     *  的口：三个收口交卷前都过这一道；站点没配=原样放行，异常不炸交卷。 */
+    const sanitizeReply = typeof site.sanitizeReply === 'function'
+      ? (t) => { try { return site.sanitizeReply(String(t ?? '')); } catch { return String(t ?? ''); } }
+      : (t) => String(t ?? '');
+
     /** DOM 收话兜底（只对给了 domReplySelector 的站启用）：最后一段回复容器文本。 */
     function lastReplyText() {
       if (!site.domReplySelector) return '';
@@ -428,7 +467,7 @@
       const deliveryId = inflight.deliveryId;
       const startedAt = inflight.startedAt;
       const gate = (gateResult && gateResult.at >= startedAt) ? gateResult : null;
-      const reply = reconcileWithDom((gate?.content || '').trim());
+      const reply = sanitizeReply(reconcileWithDom((gate?.content || '').trim()));
       if (!reply) return;
       const thinking = (gate?.thinking || '').trim();
       if (gate?.dedupDropped) seatLog(`网络闸去重：本回合吞掉双路重影 ${gate.dedupDropped} 字（2026-10-13 全文翻倍闸）`);
@@ -436,6 +475,7 @@
       cancelSendRetry?.(); // 交卷了：同单的焦点重试撤掉，别再把话发一遍
       seatLog(`回复结束（${gate ? 'net直报' : 'dom直报'}），正文 ${reply.length} 字${thinking ? ` / 思考 ${thinking.length} 字` : ''}`);
       report({ type: 'reply', deliveryId, text: reply, ...(thinking ? { thinking } : {}) });
+      clearFallbackTextarea();
     }
 
     async function runDeliver(msg) {
@@ -450,8 +490,9 @@
         // 现在轮询等就绪（上限 INPUT_WAIT_MS，覆盖唤醒~就绪的常态 5~15s，
         // 也在服务端发送期 120s 保险丝之内）；上限内仍无=真问题（选择器
         // 失效/页面没加载出输入区），响亮失败带盘点，不掩盖。
-        const hit = await waitForInput(INPUT_WAIT_MS);
-        if (!hit) throw new Error(`等 ${INPUT_WAIT_MS / 1000}s 输入框仍未就绪。页面输入类元素盘点：${JSON.stringify(describeEditors())}`);
+        const waitMs = site.inputWaitMs ?? INPUT_WAIT_MS; // 站点可调（2026-10-21：chatgpt 冷加载 ProseMirror ~22s 才可用，20s 等不起）
+        const hit = await waitForInput(waitMs);
+        if (!hit) throw new Error(`等 ${waitMs / 1000}s 输入框仍未就绪。页面输入类元素盘点：${JSON.stringify(describeEditors())}`);
         seatLog(`输入框命中：${hit.sel}（tag=${hit.el.tagName}${hit.el.id ? ` #${hit.el.id}` : ''}）`);
         setInputValue(hit.el, text);
         await sleep(150);
@@ -498,13 +539,14 @@
         // 本轮）；给了 domReplySelector 的站，闸缺席时 DOM 兜底取最后一段回答
         // （思考拿不到就留空，绝不拿别的节点凑数）。
         const gate = (gateResult && gateResult.at >= startedAt) ? gateResult : null;
-        const reply = reconcileWithDom((gate?.content || '').trim());
+        const reply = sanitizeReply(reconcileWithDom((gate?.content || '').trim()));
         const thinking = (gate?.thinking || '').trim();
         if (!reply) throw new Error(site.noReplyNote);
         const gateNote = site.domReplySelector ? `${gate ? '+网络闸' : ''}` : '';
         seatLog(`回复结束（${how}${gateNote}），正文 ${reply.length} 字${thinking ? ` / 思考 ${thinking.length} 字` : ''}`);
         cancelSendRetry?.(); // 交卷了：同单的焦点重试撤掉，别再把话发一遍
         report({ type: 'reply', deliveryId, text: reply, ...(thinking ? { thinking } : {}) });
+        clearFallbackTextarea();
         return { accepted: true };
       } catch (e) {
         if (phase === 'send') {
@@ -653,11 +695,12 @@
         if (how === 'timeout') throw new Error('领养后等回复超时');
         const gate = (gateResult && gateResult.at >= startedAt) ? gateResult : null;
         const dom = lastReplyText();
-        const reply = dom.trim() || (gate?.content || '').trim();
+        const reply = sanitizeReply(dom.trim() || (gate?.content || '').trim());
         const thinking = (gate?.thinking || '').trim();
         if (!reply) throw new Error(site.noReplyNote);
         seatLog(`查岗收割完成（${how}），正文 ${reply.length} 字${thinking ? ` / 思考 ${thinking.length} 字` : ''}`);
         report({ type: 'reply', deliveryId, text: reply, ...(thinking ? { thinking } : {}) });
+        clearFallbackTextarea();
       } catch (e) {
         // 领养收尾失败与收话失败同款待遇（2026-10-02 用户定案）：降级留痕，绝
         // 不是 error——服务端回合还在账上，静默看护 30s reload（额度没用完时）
@@ -783,6 +826,7 @@
       setTimeout(() => seatLog(`锚点取证盘点（本站锚点未配齐，领养收尾全靠它）：${scanReplyDom()}`), 5000);
     }
     if (site.logTitleCalibration) seatLog(`会话名解析校准：raw="${String(document.title).trim()}" → "${site.parseSessionTitle(document.title)}"`);
+    if (site.rev) seatLog(`站点包版本：rev=${site.rev}（改站点包代码后本行不变=浏览器没吃到新码，去扩展管理页重载扩展）`);
 
     report({ type: 'url' }); // 上线报到（sessionId 可能还没生成：空串也让服务端记账）
     helloServer(); // 领养在飞回合（查岗收割模型：reload 后接回 deliveryId 继续收结尾）

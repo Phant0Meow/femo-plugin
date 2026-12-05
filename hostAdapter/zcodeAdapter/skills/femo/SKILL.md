@@ -1,6 +1,9 @@
 ---
 name: femo
 description: "FEMO 多智能体编排系统：把\"多个 AI 、多步骤\"编排成自动化脚本(.femo)，将流程固化，方便当下运行和未来复用。FEMO 引擎将运行你设计的任何 AI 智能体流程。适用场景包括但不限于：你想固化踩坑经验、to do 清单、多步骤工作流；多个AI分头调研、讨论、互评；狼人杀等游戏流程；用户想跟你一起玩游戏；想找更多AI聊天；斯坦福小镇式AI涌现生活。当场景合适时，你可以提议用femo，详细信息你应主动查阅 Skill.md。"
+license: Apache-2.0
+metadata:
+  author: Phant0Meow (jovielher)
 ---
 
 # FEMO模式（zcode 版）

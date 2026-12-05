@@ -2,6 +2,13 @@
   "name": "femo-web-adapter",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Phant0Meow (jovielher)",
+    "url": "https://github.com/Phant0Meow"
+  },
+  "homepage": "https://github.com/Phant0Meow/femo-plugin#readme",
+  "bugs": "https://github.com/Phant0Meow/femo-plugin/issues",
   "type": "module",
   "description": "FEMO 的网页版宿主适配器（DeepSeek/智谱清言/豆包…，站点包注册制）：本地服务（引擎桥+角色席路由）+ Chrome 扩展（网页会话座席）。",
   "scripts": {

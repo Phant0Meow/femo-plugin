@@ -53,6 +53,19 @@ function parseSessionTitle(raw) {
   return String(raw ?? '').trim();
 }
 
+// ── 交卷净化（站点私有层，2026-10-20）──────────────────────────────
+// 这家官网的服务端会把「AI 生成」尾注直接追加在正文流末尾（j2740 实证：网络闸
+// net直报的正文尾巴就是它——不是 DOM 兜底混进来的，剥它要赶在交卷前）。规则
+// 末尾锚定：只剥结尾的声明（连同前导空行与尾随空白），正文里讨论这句话的、
+// 末尾不是它的，一律不动；纯尾注=空串，交给骨架既有的空回复降级路径。改这句
+// 正则与 tests/deepseek-sanitize.test.mjs 两处同改（SITE.md 同源纪律表有登记）。
+const REPLY_TRAILER_RE = /(?:\s*)本回答由\s*AI\s*生成，内容仅供参考，请仔细甄别\s*$/;
+
+/** 交卷净化：剥站方追加的尾注（机器骨架经 site.sanitizeReply 在三个收口统一调用）。 */
+function sanitizeReply(text) {
+  return String(text ?? '').replace(REPLY_TRAILER_RE, '');
+}
+
 FemoSeatCore.createSeatAgent({
   tag: 'content',
   consoleTag: 'femo-seat',
@@ -64,6 +77,8 @@ FemoSeatCore.createSeatAgent({
   domBusySelector: '.ds-typing-container, [class*="typing" i][class*="container"], button[title*="停止" i], [aria-label*="停止" i]',
   // DOM 收话兜底（网络闸缺席的已知降级）：最后一段回答容器。
   domReplySelector: '.ds-markdown',
+  // 交卷净化：剥站方追加在正文流末尾的「AI 生成」尾注（sanitizeReply 本件）。
+  sanitizeReply,
   sendFailNote: '发送失败：输入框未清空且未见生成启动',
   noReplyNote: '回复已结束但页面上没有可收的内容（网络闸与 DOM 都空）',
 });

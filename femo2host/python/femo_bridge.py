@@ -406,7 +406,26 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             # 的校验面。驿站模块一并注入（hub 不 import 兄弟件，依赖倒置）；
             # 复用模式下这三笔注入在 HubClient 里是记录在案的无操作（寄信走共享
             # 信柜，远端 hub 用养桥注入的那一半）。
-            projector.set_waiting_sink(hub.set_waiting)
+            # 【事件流台账 2026-10-20】等待镜像变更过一道记录再进 hub：keys 增减
+            # 一拍一记（谁上新席/谁收麦），与引擎/桥/hub 三段台账对时序。
+            def _waiting_sink_logged(state):
+                try:
+                    import os as _os
+                    import datetime as _dt
+                    if isinstance(state, list):
+                        _shape, _keys = 'list', [str(s.get('wait_key') or '') for s in state if isinstance(s, dict)]
+                    elif isinstance(state, dict):
+                        _shape, _keys = 'dict', [str(state.get('wait_key') or '')]
+                    else:
+                        _shape, _keys = 'clear', []
+                    with open(_os.path.join(_os.environ.get('FEMO_DATA_DIR') or 'user_data',
+                                            'debug-event-flow.log'), 'a', encoding='utf-8') as _f:
+                        _f.write(f"[{_dt.datetime.now().isoformat()}] [bridge] waiting-sink"
+                                 f" shape={_shape} keys={_keys}\n")
+                except Exception:
+                    pass
+                hub.set_waiting(state)
+            projector.set_waiting_sink(_waiting_sink_logged)
             hub.set_mailbox(mailbox)
             # 信箱宿主 id（2026-09-24 多实例并存）：hub 寄人类信的 target_host
             # 必须与本桥 drain_outgoing 的过滤词同源（args.host）——以前 hub 拿
@@ -1175,6 +1194,19 @@ def build_stage(args, femo_root, mailbox, mail_courier, projection_hub,
             # 【观测】引擎→桥的每一次事件都留痕：卡死时用它回答
             # 「引擎到底有没有 emit ai_done / node_settled」。
             _trace(f"engine→bridge event={event_type} job={job_id}")
+            # 【事件流台账 2026-10-20】引擎→桥每一拍落盘（独立文件，不依赖
+            # FEMO_BRIDGE_TRACE 开关）：human_wait/human_done 带不带 wait_key
+            # 在这行见分晓。文件=user_data/debug-event-flow.log。
+            try:
+                import os as _os
+                import datetime as _dt
+                _wk = data.get('wait_key') if isinstance(data, dict) else None
+                with open(_os.path.join(_os.environ.get('FEMO_DATA_DIR') or 'user_data',
+                                        'debug-event-flow.log'), 'a', encoding='utf-8') as _f:
+                    _f.write(f"[{_dt.datetime.now().isoformat()}] [bridge] cb event={event_type}"
+                             f" job={job_id} wk={_wk}\n")
+            except Exception:
+                pass
             payload = {**(data if isinstance(data, dict) else {}), 'job_id': job_id}
             jm.observe_event(job_id, event_type, payload)      # 状态机旁挂（§7.5）
             # 先投递后发事件（2026-09-16 上门投递）：_mailbox_post 内含产信+投递员

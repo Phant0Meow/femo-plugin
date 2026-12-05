@@ -1,4 +1,5 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-lightgrey?style=flat-square)](https://opensource.org/licenses/Apache-2.0)
+[![Author](https://img.shields.io/badge/Author-Phant0Meow%20%28jovielher%29-blue?style=flat-square&logo=github)](https://github.com/Phant0Meow)
 [![Python](https://img.shields.io/badge/Python-3.6%2B-blue?style=flat-square&logo=python)](https://www.python.org/)
 [![dsh plugin](https://img.shields.io/badge/dsh-plugin-blue?style=flat-square)](https://github.com/Phant0Meow/femo-plugin)
 [![femo-Script Generator](https://img.shields.io/badge/femo-Script%20Generator-green?style=flat-square&logo=github)](https://github.com/Phant0Meow/femo-plugin/tree/main/femoGen)
@@ -9,6 +10,7 @@
 <a id="中文版"></a>
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-lightgrey?style=flat-square)](https://opensource.org/licenses/Apache-2.0)
+[![Author](https://img.shields.io/badge/Author-Phant0Meow%20%28jovielher%29-blue?style=flat-square&logo=github)](https://github.com/Phant0Meow)
 [![Python](https://img.shields.io/badge/Python-3.6%2B-blue?style=flat-square&logo=python)](https://www.python.org/)
 [![dsh插件](https://img.shields.io/badge/dsh-插件-blue?style=flat-square)](https://github.com/Phant0Meow/femo-plugin)
 [![FEMO脚本生成器](https://img.shields.io/badge/femo-FEMO脚本生成器-green?style=flat-square&logo=github)](https://github.com/Phant0Meow/femo-plugin/tree/main/femoGen)
@@ -332,7 +334,9 @@ npm run build                 # lib/index.js（host）+ lib/client.js（browser�
 
 ## 许可证
 
-Apache-2.0
+- **作者**：[Phant0Meow](https://github.com/Phant0Meow)（jovielher）
+- **版权**：Copyright © 2026 Phant0Meow (jovielher)。版权与归属声明见 [NOTICE](NOTICE)。
+- **许可证**：[Apache-2.0](LICENSE)
 
 ## 设计哲学
 - 🔗 **流程解耦**：femo 把「流程定义」和「代码实现」彻底解耦。Harness 是死的，femo 是活的——改流程只需要改脚本，其他交给编译器。
@@ -391,6 +395,7 @@ Apache-2.0
 <a id="english"></a>
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-lightgrey?style=flat-square)](https://opensource.org/licenses/Apache-2.0)
+[![Author](https://img.shields.io/badge/Author-Phant0Meow%20%28jovielher%29-blue?style=flat-square&logo=github)](https://github.com/Phant0Meow)
 [![Python](https://img.shields.io/badge/Python-3.6%2B-blue?style=flat-square&logo=python)](https://www.python.org/)
 [![dsh plugin](https://img.shields.io/badge/dsh-plugin-blue?style=flat-square)](https://github.com/Phant0Meow/femo-plugin)
 [![femo-Script Generator](https://img.shields.io/badge/femo-Script%20Generator-green?style=flat-square&logo=github)](https://github.com/Phant0Meow/femo-plugin/tree/main/femoGen)
@@ -570,6 +575,12 @@ A dsh session = your main-model session + the multi-agent script engine:
 > Operational details — folder layout, the full config table, `@func` / `file:` placement conventions, script error tolerance, zero-token dry-run debugging, pause & resume, and dsh version compatibility — are all documented in the Chinese half of this README.
 
 ---
+
+## License
+
+- **Author**: [Phant0Meow](https://github.com/Phant0Meow) (jovielher)
+- **Copyright**: © 2026 Phant0Meow (jovielher). See [NOTICE](NOTICE) for attribution notices.
+- **License**: [Apache-2.0](LICENSE)
 
 ## Design Philosophy
 - 🔗 **Flow Decoupling**: femo completely decouples "flow definition" from "code implementation." The harness is rigid; femo is alive — change the flow by simply editing the script, leave the rest to the compiler.

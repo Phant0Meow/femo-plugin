@@ -14018,6 +14018,17 @@ var mainCheckpointLabel = (checkpoint) => {
   const first = Object.values(checkpoint)[0];
   return typeof first === "string" && first.length > 0 ? first : null;
 };
+function isEditableTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.isContentEditable) return true;
+  return target.closest(
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"]'
+  ) !== null;
+}
+function isCanvasVisible(el) {
+  if (el === null || el === void 0 || !el.isConnected) return false;
+  return getComputedStyle(el).visibility !== "hidden";
+}
 var FEMOEditor = (0, import_react20.forwardRef)(function FEMOEditor2({ plugin = false, onRun, onPause, initialScript, initialCheckpoint, initialRunning = false, sessionStateLoaded = false, onExport, onImport, onListFemoFiles, onPickFemoFile, onForgetFemoFile, savedPath, onBackToShell, onRestoreError, onPersistScript, getRecordScript, sessionId = "", enginePending = false, onEngineRetry, initialJobId, jobIds, initialWaitingHuman, initialLastError } = {}, ref) {
   const [themeSel, setThemeSel] = (0, import_react20.useState)(() => {
     try {
@@ -14839,10 +14850,11 @@ var FEMOEditor = (0, import_react20.forwardRef)(function FEMOEditor2({ plugin = 
   }, [plugin, initialCheckpoint, nodes]);
   (0, import_react20.useEffect)(() => {
     const handleKeyDown = (e) => {
-      if (e.code === "Space" && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
-        e.preventDefault();
-        setSpaceHeld(true);
-      }
+      if (e.code !== "Space" || e.isComposing) return;
+      if (isEditableTarget(e.target)) return;
+      if (!isCanvasVisible(cvRef.current)) return;
+      e.preventDefault();
+      setSpaceHeld(true);
     };
     const handleKeyUp = (e) => {
       if (e.code === "Space") setSpaceHeld(false);
@@ -14900,7 +14912,10 @@ var FEMOEditor = (0, import_react20.forwardRef)(function FEMOEditor2({ plugin = 
   }, []);
   (0, import_react20.useEffect)(() => {
     const h = (e) => {
-      if ((e.key === "Delete" || e.key === "Backspace") && sel && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
+      if (e.key !== "Delete" && e.key !== "Backspace") return;
+      if (isEditableTarget(e.target)) return;
+      if (!isCanvasVisible(cvRef.current)) return;
+      if (sel) {
         if (sel.type === "node") {
           const node = nm.get(sel.id);
           if (node?.type === "special") {
@@ -19532,7 +19547,90 @@ function FemoEditorView(props) {
 }
 
 // client/client-ui/view-button.tsx
+var import_react24 = require("react");
+var import_react_dom4 = require("react-dom");
+
+// client/client-ui/anchored-menu.ts
 var import_react23 = require("react");
+var VIEWPORT_MARGIN = 8;
+var TRIGGER_GAP = 4;
+function anchorOf(trigger, menuWidth) {
+  const rect = trigger.getBoundingClientRect();
+  const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - menuWidth - VIEWPORT_MARGIN);
+  return {
+    top: rect.bottom + TRIGGER_GAP,
+    left: Math.min(Math.max(VIEWPORT_MARGIN, rect.left), maxLeft)
+  };
+}
+function useAnchoredMenu(menuWidth) {
+  const [open, setOpen] = (0, import_react23.useState)(false);
+  const [anchor, setAnchor] = (0, import_react23.useState)(void 0);
+  const triggerRef = (0, import_react23.useRef)(null);
+  const menuRef = (0, import_react23.useRef)(null);
+  const place = (0, import_react23.useCallback)(() => {
+    const trigger = triggerRef.current;
+    if (trigger === null) return;
+    setAnchor(anchorOf(trigger, menuWidth));
+  }, [menuWidth]);
+  const toggle = (0, import_react23.useCallback)(() => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    place();
+    setOpen(true);
+  }, [open, place]);
+  const close = (0, import_react23.useCallback)(() => {
+    setOpen(false);
+  }, []);
+  (0, import_react23.useEffect)(() => {
+    if (!open) return;
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [open, place]);
+  (0, import_react23.useLayoutEffect)(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    const trigger = triggerRef.current;
+    if (menu === null || trigger === null) return;
+    const rect = trigger.getBoundingClientRect();
+    const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - menu.offsetWidth - VIEWPORT_MARGIN);
+    const left = Math.min(Math.max(VIEWPORT_MARGIN, rect.left), maxLeft);
+    const top = rect.bottom + TRIGGER_GAP;
+    setAnchor((prev) => prev !== void 0 && prev.left === left && prev.top === top ? prev : { top, left });
+  });
+  (0, import_react23.useEffect)(() => {
+    if (!open) return;
+    const onPointerDown = (event) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target) === true) return;
+      if (menuRef.current?.contains(target) === true) return;
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [open]);
+  (0, import_react23.useEffect)(() => {
+    if (!open) return;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+  return { open, toggle, close, anchor, triggerRef, menuRef };
+}
+
+// client/client-ui/view-button.tsx
 var import_jsx_runtime24 = require("react/jsx-runtime");
 var FEMO_EDITOR_TAB_LABEL = "FEMO";
 var CHAT_TAB_LABELS = ["\u5BF9\u8BDD", "Chat"];
@@ -19544,11 +19642,11 @@ function readActiveTabKind() {
 function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, listProjectionWindows }) {
   const sessionId = useSession((snapshot2) => snapshot2.sessionId);
   const view = useView(sessionId);
-  const [open, setOpen] = (0, import_react23.useState)(false);
-  const [proj, setProj] = (0, import_react23.useState)({ actors: {} });
-  const [hint, setHint] = (0, import_react23.useState)(null);
-  const hintSeq = (0, import_react23.useRef)(0);
-  const showHint = (0, import_react23.useCallback)((text) => {
+  const anchored = useAnchoredMenu(160);
+  const [proj, setProj] = (0, import_react24.useState)({ actors: {} });
+  const [hint, setHint] = (0, import_react24.useState)(null);
+  const hintSeq = (0, import_react24.useRef)(0);
+  const showHint = (0, import_react24.useCallback)((text) => {
     hintSeq.current += 1;
     const seq2 = hintSeq.current;
     setHint({ text, seq: seq2 });
@@ -19556,7 +19654,7 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
       if (hintSeq.current === seq2) setHint(null);
     }, 8e3);
   }, []);
-  const refreshWindows = (0, import_react23.useCallback)(async (sid) => {
+  const refreshWindows = (0, import_react24.useCallback)(async (sid) => {
     try {
       const windows = await listProjectionWindows(sid);
       setProj(windows);
@@ -19585,8 +19683,8 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
     return sessionId.startsWith("femo-proj-") && typeof summary?.parentId === "string";
   });
   const isProjWindow = typeof sessionId === "string" && sessionId.startsWith("femo-proj-");
-  const [related, setRelated] = (0, import_react23.useState)(false);
-  (0, import_react23.useEffect)(() => {
+  const [related, setRelated] = (0, import_react24.useState)(false);
+  (0, import_react24.useEffect)(() => {
     if (isProjWindow || typeof sessionId !== "string") return;
     let stopped = false;
     let timer = 0;
@@ -19607,16 +19705,16 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
     };
   }, [sessionId, isProjWindow]);
   const viewEligible = isProjWindow && mainSid !== void 0 || related;
-  (0, import_react23.useEffect)(() => {
+  (0, import_react24.useEffect)(() => {
     if (mainSid === void 0) return;
     editorPageOpenSession(mainSid);
     return () => {
       editorPageCloseSession(mainSid);
     };
   }, [mainSid]);
-  const [scriptActors, setScriptActors] = (0, import_react23.useState)([]);
-  const actorsFetchSeq = (0, import_react23.useRef)(0);
-  const refreshActors = (0, import_react23.useCallback)((sid) => {
+  const [scriptActors, setScriptActors] = (0, import_react24.useState)([]);
+  const actorsFetchSeq = (0, import_react24.useRef)(0);
+  const refreshActors = (0, import_react24.useCallback)((sid) => {
     const seq2 = ++actorsFetchSeq.current;
     console.log(`[femo-diag] GET /actors?sessionId=${sid} (seq=${seq2})`);
     void fetch(`/femo-plugin/actors?sessionId=${encodeURIComponent(sid)}`).then((response) => response.json()).then((data) => {
@@ -19634,25 +19732,25 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
       console.log(`[femo-diag] /actors fetch failed: ${String(error)}`);
     });
   }, []);
-  (0, import_react23.useEffect)(() => {
+  (0, import_react24.useEffect)(() => {
     if (!viewEligible || mainSid === void 0) return;
     refreshActors(mainSid);
     return () => {
       actorsFetchSeq.current += 1;
     };
   }, [viewEligible, mainSid, refreshActors]);
-  (0, import_react23.useEffect)(() => {
-    if (!open || !viewEligible || mainSid === void 0) return;
+  (0, import_react24.useEffect)(() => {
+    if (!anchored.open || !viewEligible || mainSid === void 0) return;
     refreshActors(mainSid);
     warmCatalog?.(mainSid);
     void refreshWindows(mainSid);
-  }, [open, viewEligible, mainSid, refreshActors, warmCatalog, refreshWindows]);
-  (0, import_react23.useEffect)(() => {
+  }, [anchored.open, viewEligible, mainSid, refreshActors, warmCatalog, refreshWindows]);
+  (0, import_react24.useEffect)(() => {
     if (!viewEligible || mainSid === void 0) return;
     void refreshWindows(mainSid);
   }, [viewEligible, mainSid, refreshWindows, scriptActors.length]);
   const pickView = (id) => {
-    setOpen(false);
+    anchored.close();
     const windowsOf = (w) => id === "god" ? w.god : id === "stage" ? w.stage : w.actors[id];
     void (async () => {
       if (id === "offstage") {
@@ -19679,20 +19777,7 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
     })();
   };
   const snapshot = useSession((s) => s);
-  const rootRef = (0, import_react23.useRef)(null);
-  (0, import_react23.useEffect)(() => {
-    if (!open) return;
-    const closeOutside = (event) => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-    };
-  }, [open]);
-  (0, import_react23.useEffect)(() => {
+  (0, import_react24.useEffect)(() => {
     const STYLE_ID = "femo-plugin-proj-mother-name";
     let style = document.getElementById(STYLE_ID);
     if (style === null) {
@@ -19706,7 +19791,7 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
       style.textContent = "";
     };
   }, [sessionId]);
-  (0, import_react23.useEffect)(() => {
+  (0, import_react24.useEffect)(() => {
     if (pendingTabTransfer === null || !femoFamily) return;
     const { kind, expiresAt } = pendingTabTransfer;
     if (Date.now() > expiresAt) {
@@ -19740,7 +19825,7 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
       window.clearInterval(timer);
     };
   }, [sessionId, femoFamily]);
-  const { chatActors } = (0, import_react23.useMemo)(() => {
+  const { chatActors } = (0, import_react24.useMemo)(() => {
     const actors2 = /* @__PURE__ */ new Set();
     for (const node of snapshot.chat?.nodes?.values() ?? []) {
       if (node.kind !== "femo-role") continue;
@@ -19766,66 +19851,77 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
     return typeof sessionId === "string" && sessionId.startsWith("femo-proj-") ? "god" : void 0;
   })();
   const label = activeViewId === "god" ? "\u4E0A\u5E1D\u89C6\u89D2" : activeViewId === "stage" ? "FEMO\u5185\u89C6\u89D2" : activeViewId === "offstage" ? "FEMO\u5916 \xB7 \u4E3B\u6A21\u578B" : activeViewId ?? "\u4E0A\u5E1D\u89C6\u89D2";
-  const menu = open ? /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("div", { style: {
-    position: "absolute",
-    top: "100%",
-    left: "0",
-    minWidth: "160px",
-    maxHeight: "300px",
-    overflowY: "auto",
-    background: "var(--dsw-alias-bg-layer-1, #fff)",
-    border: "1px solid var(--dsw-alias-border-l2, #ddd)",
-    borderRadius: "8px",
-    boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
-    padding: "4px",
-    zIndex: 100,
-    fontSize: "13px"
-  }, children: [
-    { id: "offstage", label: "FEMO\u5916 \xB7 \u4E3B\u6A21\u578B", Icon: FaRobot },
-    { id: "god", label: "\u4E0A\u5E1D\u89C6\u89D2", Icon: FaPodcast },
-    // 戏内项与角色项同门槛（2026-08-28 用户拍板"和角色视角一个道理"）：
-    // 有FEMO脚本记录（角色表非空）才显示——没跑过的脚本其 stage 窗会被宿主
-    // 判 blank（Hero 态隐藏整个 header，点进去连视角菜单都消失换不回来）。
-    ...actors.length > 0 ? [{ id: "stage", label: "FEMO\u5185\u89C6\u89D2", Icon: FaClapperboard }] : [],
-    ...actors.map((actor) => ({ id: actor, label: actor, Icon: FaUserSecret }))
-  ].map((item) => /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
-    "button",
-    {
-      type: "button",
-      onClick: () => {
-        pickView(item.id);
-      },
-      style: {
-        display: "flex",
-        alignItems: "center",
-        gap: "7px",
-        width: "100%",
-        padding: "6px 10px",
-        border: "none",
-        borderRadius: "6px",
-        background: item.id === activeViewId ? "var(--dsw-alias-button-info-fill, #4a9eff)" : "transparent",
-        color: item.id === activeViewId ? "#fff" : "var(--dsw-alias-label-primary, #222)",
-        cursor: "pointer",
-        textAlign: "left",
-        whiteSpace: "nowrap"
-      },
-      children: [
-        /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(item.Icon, { size: 14 }),
-        /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { children: item.label })
-      ]
-    },
-    item.id
-  )) }) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { ref: rootRef, style: { position: "relative" }, children: [
+  const menu = anchored.open && anchored.anchor !== void 0 ? (0, import_react_dom4.createPortal)(
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(
+      "div",
+      {
+        ref: anchored.menuRef,
+        role: "menu",
+        style: {
+          position: "fixed",
+          top: anchored.anchor.top,
+          left: anchored.anchor.left,
+          minWidth: "160px",
+          maxHeight: "300px",
+          overflowY: "auto",
+          background: "var(--dsw-alias-bg-layer-1, #fff)",
+          border: "1px solid var(--dsw-alias-border-l2, #ddd)",
+          borderRadius: "8px",
+          boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
+          padding: "4px",
+          zIndex: 1200,
+          fontSize: "13px"
+        },
+        children: [
+          { id: "offstage", label: "FEMO\u5916 \xB7 \u4E3B\u6A21\u578B", Icon: FaRobot },
+          { id: "god", label: "\u4E0A\u5E1D\u89C6\u89D2", Icon: FaPodcast },
+          // 戏内项与角色项同门槛（2026-08-28 用户拍板"和角色视角一个道理"）：
+          // 有FEMO脚本记录（角色表非空）才显示——没跑过的脚本其 stage 窗会被宿主
+          // 判 blank（Hero 态隐藏整个 header，点进去连视角菜单都消失换不回来）。
+          ...actors.length > 0 ? [{ id: "stage", label: "FEMO\u5185\u89C6\u89D2", Icon: FaClapperboard }] : [],
+          ...actors.map((actor) => ({ id: actor, label: actor, Icon: FaUserSecret }))
+        ].map((item) => /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
+          "button",
+          {
+            type: "button",
+            onClick: () => {
+              pickView(item.id);
+            },
+            style: {
+              display: "flex",
+              alignItems: "center",
+              gap: "7px",
+              width: "100%",
+              padding: "6px 10px",
+              border: "none",
+              borderRadius: "6px",
+              background: item.id === activeViewId ? "var(--dsw-alias-button-info-fill, #4a9eff)" : "transparent",
+              color: item.id === activeViewId ? "#fff" : "var(--dsw-alias-label-primary, #222)",
+              cursor: "pointer",
+              textAlign: "left",
+              whiteSpace: "nowrap"
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(item.Icon, { size: 14 }),
+              /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { children: item.label })
+            ]
+          },
+          item.id
+        ))
+      }
+    ),
+    document.body
+  ) : null;
+  return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { ref: anchored.triggerRef, children: [
     /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
       "button",
       {
         type: "button",
         "aria-haspopup": "menu",
-        "aria-expanded": open,
+        "aria-expanded": anchored.open,
         title: activeViewId === "god" ? "\u4E0A\u5E1D\u89C6\u89D2\uFF1A\u663E\u793A\u5168\u90E8\u6D88\u606F" : activeViewId === "stage" ? "FEMO\u5185\u89C6\u89D2\uFF1A\u811A\u672C\u5185\u5168\u90E8\u5185\u5BB9\uFF08\u4E0D\u542BFEMO\u5916\u5BF9\u8BDD\uFF09" : activeViewId === "offstage" ? "FEMO\u5916 \xB7 \u4E3B\u6A21\u578B" : `\u89D2\u8272\u89C6\u89D2\uFF1A\u4EC5\u663E\u793A ${activeViewId} \u53EF\u89C1\u7684\u6D88\u606F`,
         onClick: () => {
-          setOpen((value) => !value);
+          anchored.toggle();
         },
         style: {
           display: "inline-flex",
@@ -19842,36 +19938,38 @@ function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, lis
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(FaEye, { size: 12 }),
           /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { children: label }),
-          /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { style: { display: "inline-flex", alignItems: "center", transform: open ? "rotate(180deg)" : void 0, transition: "transform 150ms ease" }, children: /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(IconChevronDown, {}) })
+          /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { style: { display: "inline-flex", alignItems: "center", transform: anchored.open ? "rotate(180deg)" : void 0, transition: "transform 150ms ease" }, children: /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(IconChevronDown, {}) })
         ]
       }
     ),
     menu,
-    hint !== null && /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
-      "div",
-      {
-        style: {
-          position: "absolute",
-          top: "100%",
-          left: 0,
-          marginTop: 4,
-          maxWidth: 260,
-          padding: "6px 8px",
-          borderRadius: 8,
-          background: "var(--dsw-alias-bg-layer-1, #fff)",
-          border: "1px solid var(--dsw-alias-border-l2, #ddd)",
-          boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
-          fontSize: 11.5,
-          lineHeight: 1.5,
-          color: "var(--dsw-alias-label-primary, #222)",
-          whiteSpace: "normal",
-          zIndex: 101
-        },
-        children: [
-          "\u26A0 ",
-          hint.text
-        ]
-      }
+    hint !== null && anchored.anchor !== void 0 && (0, import_react_dom4.createPortal)(
+      /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
+        "div",
+        {
+          style: {
+            position: "fixed",
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
+            maxWidth: 260,
+            padding: "6px 8px",
+            borderRadius: 8,
+            background: "var(--dsw-alias-bg-layer-1, #fff)",
+            border: "1px solid var(--dsw-alias-border-l2, #ddd)",
+            boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
+            fontSize: 11.5,
+            lineHeight: 1.5,
+            color: "var(--dsw-alias-label-primary, #222)",
+            whiteSpace: "normal",
+            zIndex: 1201
+          },
+          children: [
+            "\u26A0 ",
+            hint.text
+          ]
+        }
+      ),
+      document.body
     )
   ] });
 }
@@ -19902,7 +20000,8 @@ function FemoSubagentCount({ useSession, useSessions, useSessionStatus, openChil
 }
 
 // client/client-ui/cast-button.tsx
-var import_react24 = require("react");
+var import_react25 = require("react");
+var import_react_dom5 = require("react-dom");
 var import_jsx_runtime25 = require("react/jsx-runtime");
 function FemoCastButton({ useSession, useSessions }) {
   const sessionId = useSession((snapshot) => snapshot.sessionId);
@@ -19912,13 +20011,12 @@ function FemoCastButton({ useSession, useSessions }) {
     const summary = state.byId[sessionId];
     return summary?.parentId === void 0 ? sessionId : void 0;
   });
-  const [open, setOpen] = (0, import_react24.useState)(false);
-  const [data, setData] = (0, import_react24.useState)({ bindings: {}, souls: [] });
-  const [busy, setBusy] = (0, import_react24.useState)(false);
-  const [hint, setHint] = (0, import_react24.useState)(null);
-  const hintSeq = (0, import_react24.useRef)(0);
-  const rootRef = (0, import_react24.useRef)(null);
-  const showHint = (0, import_react24.useCallback)((text) => {
+  const anchored = useAnchoredMenu(200);
+  const [data, setData] = (0, import_react25.useState)({ bindings: {}, souls: [] });
+  const [busy, setBusy] = (0, import_react25.useState)(false);
+  const [hint, setHint] = (0, import_react25.useState)(null);
+  const hintSeq = (0, import_react25.useRef)(0);
+  const showHint = (0, import_react25.useCallback)((text) => {
     hintSeq.current += 1;
     const seq2 = hintSeq.current;
     setHint({ text, seq: seq2 });
@@ -19926,29 +20024,17 @@ function FemoCastButton({ useSession, useSessions }) {
       if (hintSeq.current === seq2) setHint(null);
     }, 8e3);
   }, []);
-  const reload = (0, import_react24.useCallback)(async () => {
+  const reload = (0, import_react25.useCallback)(async () => {
     const response = await fetch("/femo-plugin/cast");
     const json = await response.json();
     if (json.ok !== true) throw new Error(json.error ?? "cast fetch failed");
     setData({ bindings: json.bindings ?? {}, souls: json.souls ?? [] });
   }, []);
-  (0, import_react24.useEffect)(() => {
+  (0, import_react25.useEffect)(() => {
     if (mainSid === void 0) return;
     void reload().catch(() => void 0);
   }, [mainSid, reload]);
-  (0, import_react24.useEffect)(() => {
-    if (!open) return;
-    const closeOutside = (event) => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-    };
-  }, [open]);
-  const act = (0, import_react24.useCallback)(async (action, soulId) => {
+  const act = (0, import_react25.useCallback)(async (action, soulId) => {
     if (busy || mainSid === void 0) return;
     setBusy(true);
     try {
@@ -19972,70 +20058,81 @@ function FemoCastButton({ useSession, useSessions }) {
   if (mainSid === void 0) return null;
   const currentSoul = Object.entries(data.bindings).find(([, entry]) => entry.sid === mainSid)?.[0];
   const souls = data.souls.filter((soul) => soul.soul_id !== "human");
-  const menu = open ? /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)("div", { style: {
-    position: "absolute",
-    top: "100%",
-    left: "0",
-    minWidth: "200px",
-    maxHeight: "320px",
-    overflowY: "auto",
-    background: "var(--dsw-alias-bg-layer-1, #fff)",
-    border: "1px solid var(--dsw-alias-border-l2, #ddd)",
-    borderRadius: "8px",
-    boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
-    padding: "4px",
-    zIndex: 100,
-    fontSize: "13px"
-  }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { style: { padding: "5px 10px 3px", fontSize: 11, color: "var(--dsw-alias-label-tertiary, #999)", whiteSpace: "nowrap" }, children: "\u63D0\u540D\u540E\u672C\u4F1A\u8BDD\u51FA\u6F14\u8BE5\u89D2\u8272\uFF08\u4E0D\u62C9\u5B50\u4EE3\u7406\uFF09\uFF1B\u540C\u89D2\u591A\u7968\u65F6\u6700\u540E\u4E00\u6B21\u6307\u6D3E\u7B97\u6570" }),
-    souls.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { style: { padding: "6px 10px", color: "var(--dsw-alias-label-tertiary, #999)" }, children: "\u89D2\u8272\u5E93\u4E3A\u7A7A" }),
-    souls.map((soul) => {
-      const holder = data.bindings[soul.soul_id];
-      const isMine = holder !== void 0 && holder.sid === mainSid;
-      const isTaken = holder !== void 0 && !isMine;
-      return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
-        "button",
-        {
-          type: "button",
-          disabled: busy,
-          onClick: () => {
-            void act(isMine ? "unbind" : "bind", soul.soul_id);
-          },
-          title: isMine ? "\u70B9\u51FB\u89E3\u7ED1\uFF08\u9000\u6389\u672C\u4F1A\u8BDD\u7684\u63D0\u540D\uFF09" : isTaken ? "\u5DF2\u7531\u5176\u4ED6\u4F1A\u8BDD\u63D0\u540D\u2014\u2014\u70B9\u51FB\u6539\u63D0\u672C\u4F1A\u8BDD\uFF08\u6700\u540E\u4E00\u6B21\u6307\u6D3E\u7B97\u6570\uFF0C\u4E0B\u4E00\u573A\u5B9A\u683C\u751F\u6548\uFF09" : "\u63D0\u540D\u4E3A\u672C\u4F1A\u8BDD\u89D2\u8272",
-          style: {
-            display: "flex",
-            alignItems: "center",
-            gap: "7px",
-            width: "100%",
-            padding: "6px 10px",
-            border: "none",
-            borderRadius: "6px",
-            background: isMine ? "var(--dsw-alias-button-info-fill, #4a9eff)" : "transparent",
-            color: isMine ? "#fff" : "var(--dsw-alias-label-primary, #222)",
-            cursor: busy ? "default" : "pointer",
-            textAlign: "left",
-            whiteSpace: "nowrap"
-          },
-          children: [
-            isMine ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(FaCircleCheck, { size: 13 }) : /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(FaMasksTheater, { size: 13 }),
-            /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { children: soul.soul_name || soul.soul_id }),
-            isTaken && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { style: { marginLeft: "auto", fontSize: 11, color: "var(--dsw-alias-label-tertiary, #999)" }, children: "\u4ED6\u5E2D\u63D0\u540D" })
-          ]
+  const menu = anchored.open && anchored.anchor !== void 0 ? (0, import_react_dom5.createPortal)(
+    /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
+      "div",
+      {
+        ref: anchored.menuRef,
+        role: "menu",
+        style: {
+          position: "fixed",
+          top: anchored.anchor.top,
+          left: anchored.anchor.left,
+          minWidth: "200px",
+          maxHeight: "320px",
+          overflowY: "auto",
+          background: "var(--dsw-alias-bg-layer-1, #fff)",
+          border: "1px solid var(--dsw-alias-border-l2, #ddd)",
+          borderRadius: "8px",
+          boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
+          padding: "4px",
+          zIndex: 1200,
+          fontSize: "13px"
         },
-        soul.soul_id
-      );
-    })
-  ] }) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)("div", { ref: rootRef, style: { position: "relative" }, children: [
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { style: { padding: "5px 10px 3px", fontSize: 11, color: "var(--dsw-alias-label-tertiary, #999)", whiteSpace: "nowrap" }, children: "\u63D0\u540D\u540E\u672C\u4F1A\u8BDD\u51FA\u6F14\u8BE5\u89D2\u8272\uFF08\u4E0D\u62C9\u5B50\u4EE3\u7406\uFF09\uFF1B\u540C\u89D2\u591A\u7968\u65F6\u6700\u540E\u4E00\u6B21\u6307\u6D3E\u7B97\u6570" }),
+          souls.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { style: { padding: "6px 10px", color: "var(--dsw-alias-label-tertiary, #999)" }, children: "\u89D2\u8272\u5E93\u4E3A\u7A7A" }),
+          souls.map((soul) => {
+            const holder = data.bindings[soul.soul_id];
+            const isMine = holder !== void 0 && holder.sid === mainSid;
+            const isTaken = holder !== void 0 && !isMine;
+            return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
+              "button",
+              {
+                type: "button",
+                disabled: busy,
+                onClick: () => {
+                  void act(isMine ? "unbind" : "bind", soul.soul_id);
+                },
+                title: isMine ? "\u70B9\u51FB\u89E3\u7ED1\uFF08\u9000\u6389\u672C\u4F1A\u8BDD\u7684\u63D0\u540D\uFF09" : isTaken ? "\u5DF2\u7531\u5176\u4ED6\u4F1A\u8BDD\u63D0\u540D\u2014\u2014\u70B9\u51FB\u6539\u63D0\u672C\u4F1A\u8BDD\uFF08\u6700\u540E\u4E00\u6B21\u6307\u6D3E\u7B97\u6570\uFF0C\u4E0B\u4E00\u573A\u5B9A\u683C\u751F\u6548\uFF09" : "\u63D0\u540D\u4E3A\u672C\u4F1A\u8BDD\u89D2\u8272",
+                style: {
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "7px",
+                  width: "100%",
+                  padding: "6px 10px",
+                  border: "none",
+                  borderRadius: "6px",
+                  background: isMine ? "var(--dsw-alias-button-info-fill, #4a9eff)" : "transparent",
+                  color: isMine ? "#fff" : "var(--dsw-alias-label-primary, #222)",
+                  cursor: busy ? "default" : "pointer",
+                  textAlign: "left",
+                  whiteSpace: "nowrap"
+                },
+                children: [
+                  isMine ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(FaCircleCheck, { size: 13 }) : /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(FaMasksTheater, { size: 13 }),
+                  /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { children: soul.soul_name || soul.soul_id }),
+                  isTaken && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { style: { marginLeft: "auto", fontSize: 11, color: "var(--dsw-alias-label-tertiary, #999)" }, children: "\u4ED6\u5E2D\u63D0\u540D" })
+                ]
+              },
+              soul.soul_id
+            );
+          })
+        ]
+      }
+    ),
+    document.body
+  ) : null;
+  return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)("div", { ref: anchored.triggerRef, children: [
     /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
       "button",
       {
         type: "button",
         "aria-haspopup": "menu",
-        "aria-expanded": open,
+        "aria-expanded": anchored.open,
         title: currentSoul !== void 0 ? `\u672C\u4F1A\u8BDD\u51FA\u6F14\uFF1A${currentSoul}\uFF08\u70B9\u51FB\u7BA1\u7406\u7ED1\u5B9A\uFF09` : "\u7ED1\u5B9A\u89D2\u8272\uFF1A\u8BA9\u672C\u4F1A\u8BDD\u4EB2\u81EA\u51FA\u6F14\u67D0\u4E2A\u89D2\u8272",
         onClick: () => {
-          setOpen((value) => !value);
+          anchored.toggle();
           void reload().catch(() => showHint("\u7ED1\u5B9A\u8868\u62C9\u53D6\u5931\u8D25"));
         },
         style: {
@@ -20053,61 +20150,63 @@ function FemoCastButton({ useSession, useSessions }) {
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(FaMasksTheater, { size: 12 }),
           currentSoul !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { children: currentSoul }),
-          /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { style: { display: "inline-flex", alignItems: "center", transform: open ? "rotate(180deg)" : void 0, transition: "transform 150ms ease" }, children: /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(IconChevronDown, {}) })
+          /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { style: { display: "inline-flex", alignItems: "center", transform: anchored.open ? "rotate(180deg)" : void 0, transition: "transform 150ms ease" }, children: /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(IconChevronDown, {}) })
         ]
       }
     ),
     menu,
-    hint !== null && /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(
-      "div",
-      {
-        style: {
-          position: "absolute",
-          top: "100%",
-          left: 0,
-          marginTop: 4,
-          maxWidth: 260,
-          padding: "6px 8px",
-          borderRadius: 8,
-          background: "var(--dsw-alias-bg-layer-1, #fff)",
-          border: "1px solid var(--dsw-alias-border-l2, #ddd)",
-          boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
-          fontSize: 11.5,
-          color: "var(--dsw-alias-label-primary, #222)",
-          whiteSpace: "normal",
-          zIndex: 100
-        },
-        children: hint.text
-      }
+    hint !== null && anchored.anchor !== void 0 && (0, import_react_dom5.createPortal)(
+      /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(
+        "div",
+        {
+          style: {
+            position: "fixed",
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
+            maxWidth: 260,
+            padding: "6px 8px",
+            borderRadius: 8,
+            background: "var(--dsw-alias-bg-layer-1, #fff)",
+            border: "1px solid var(--dsw-alias-border-l2, #ddd)",
+            boxShadow: "0 4px 16px rgba(0,0,0,0.15)",
+            fontSize: 11.5,
+            color: "var(--dsw-alias-label-primary, #222)",
+            whiteSpace: "normal",
+            zIndex: 1201
+          },
+          children: hint.text
+        }
+      ),
+      document.body
     )
   ] });
 }
 
 // client/client-ui/composer.tsx
-var import_react30 = require("react");
+var import_react31 = require("react");
 
 // client/client-ui/composer-common.tsx
-var import_react25 = require("react");
 var import_react26 = require("react");
+var import_react27 = require("react");
 function useProjectionValue(face2, key) {
-  const subscribe = (0, import_react25.useCallback)((onChanged) => {
+  const subscribe = (0, import_react26.useCallback)((onChanged) => {
     return face2?.projections?.faceOf(key).subscribe(onChanged) ?? (() => {
     });
   }, [face2, key]);
-  const getSnapshot = (0, import_react25.useCallback)(() => {
+  const getSnapshot = (0, import_react26.useCallback)(() => {
     return face2?.projections?.faceOf(key).getSnapshot() ?? void 0;
   }, [face2, key]);
-  return (0, import_react26.useSyncExternalStore)(subscribe, getSnapshot);
+  return (0, import_react27.useSyncExternalStore)(subscribe, getSnapshot);
 }
 function useMainSnapshot(face2) {
-  const subscribe = (0, import_react25.useCallback)((onChanged) => {
+  const subscribe = (0, import_react26.useCallback)((onChanged) => {
     return face2?.subscribe?.(onChanged) ?? (() => {
     });
   }, [face2]);
-  const getSnapshot = (0, import_react25.useCallback)(() => {
+  const getSnapshot = (0, import_react26.useCallback)(() => {
     return face2?.getSnapshot?.();
   }, [face2]);
-  return (0, import_react26.useSyncExternalStore)(subscribe, getSnapshot);
+  return (0, import_react27.useSyncExternalStore)(subscribe, getSnapshot);
 }
 function fill(template, params) {
   return template.replace(/\{(\w+)\}/gu, (_, name) => params[name] ?? "");
@@ -20220,7 +20319,7 @@ function StatsRow({ face: face2 }) {
 }
 
 // client/client-ui/composer-ring.tsx
-var import_react27 = require("react");
+var import_react28 = require("react");
 var import_dsh_client_ui_primitives2 = require("@deepseek-ai/dsh-client-ui-primitives");
 var import_jsx_runtime27 = require("react/jsx-runtime");
 function contextOccupancy(pressure) {
@@ -20241,12 +20340,12 @@ var METER_ROWS = [
 ];
 var METER_ARIA = "\u4E0A\u4E0B\u6587\u5DF2\u7528 {percent}";
 function ContextRing({ data }) {
-  const [open, setOpen] = (0, import_react27.useState)(false);
-  const rootRef = (0, import_react27.useRef)(null);
+  const [open, setOpen] = (0, import_react28.useState)(false);
+  const rootRef = (0, import_react28.useRef)(null);
   const percent = data.percent;
   const reading = `${percent}%`;
   const aria = fill(METER_ARIA, { percent: reading });
-  (0, import_react27.useEffect)(() => {
+  (0, import_react28.useEffect)(() => {
     if (!open) return;
     const onPointerDown = (e) => {
       if (e.target instanceof Node && rootRef.current?.contains(e.target) === true) return;
@@ -20338,7 +20437,7 @@ function ActorContextRing({ mainSid, actorKey }) {
 }
 
 // client/client-ui/composer-permission.tsx
-var import_react28 = require("react");
+var import_react29 = require("react");
 var import_dsh_client_ui_primitives3 = require("@deepseek-ai/dsh-client-ui-primitives");
 var import_jsx_runtime28 = require("react/jsx-runtime");
 var FULL_ACCESS = "danger-full-access";
@@ -20375,11 +20474,11 @@ var ACCESS_CONFIRM_CANCEL = "\u53D6\u6D88";
 var ACCESS_CONFIRM_ENABLE = "\u542F\u7528 Full access";
 function PermissionMenu({ face: face2, disabled }) {
   const value = useProjectionValue(face2, "permissions");
-  const [open, setOpen] = (0, import_react28.useState)(false);
-  const [pick2, setPick] = (0, import_react28.useState)(null);
-  const [confirmation, setConfirmation] = (0, import_react28.useState)(null);
-  const [acknowledged, setAcknowledged] = (0, import_react28.useState)(false);
-  (0, import_react28.useEffect)(() => {
+  const [open, setOpen] = (0, import_react29.useState)(false);
+  const [pick2, setPick] = (0, import_react29.useState)(null);
+  const [confirmation, setConfirmation] = (0, import_react29.useState)(null);
+  const [acknowledged, setAcknowledged] = (0, import_react29.useState)(false);
+  (0, import_react29.useEffect)(() => {
     if (!disabled && value !== void 0) return;
     setOpen(false);
     setAcknowledged(false);
@@ -20527,7 +20626,7 @@ function itemOutput(it) {
 }
 
 // client/client-ui/composer-run-state.tsx
-var import_react29 = require("react");
+var import_react30 = require("react");
 var IDLE_RUN_STATE = { running: false, waiting: false, waitScope: [], outVars: [] };
 function composerButtonState(args) {
   const { winKind, actor, run, mainRunning } = args;
@@ -20545,9 +20644,9 @@ function composerButtonState(args) {
   return "disabled";
 }
 function useFemoRunState(sessionId, mainSid) {
-  const [run, setRun] = (0, import_react29.useState)(IDLE_RUN_STATE);
-  const [winInfo, setWinInfo] = (0, import_react29.useState)({ winKind: "none" });
-  const applyState = (0, import_react29.useCallback)((data) => {
+  const [run, setRun] = (0, import_react30.useState)(IDLE_RUN_STATE);
+  const [winInfo, setWinInfo] = (0, import_react30.useState)({ winKind: "none" });
+  const applyState = (0, import_react30.useCallback)((data) => {
     setWinInfo({ winKind: data.winKind ?? "none", actor: data.actor });
     if (data.ok === true) {
       setRun({
@@ -20559,13 +20658,13 @@ function useFemoRunState(sessionId, mainSid) {
       });
     }
   }, []);
-  const refreshRunState = (0, import_react29.useCallback)((sessionIdValue) => {
+  const refreshRunState = (0, import_react30.useCallback)((sessionIdValue) => {
     void fetch(`/femo-plugin/projection-state?sessionId=${encodeURIComponent(sessionIdValue)}`).then((r) => r.json()).then((data) => {
       applyState(data);
     }).catch(() => {
     });
   }, [applyState]);
-  (0, import_react29.useEffect)(() => {
+  (0, import_react30.useEffect)(() => {
     if (sessionId === void 0 || !sessionId.startsWith("femo-proj-")) {
       setWinInfo({ winKind: "none" });
       return;
@@ -20585,11 +20684,11 @@ function useFemoRunState(sessionId, mainSid) {
       window.removeEventListener("focus", onVisible);
     };
   }, [sessionId, refreshRunState]);
-  (0, import_react29.useEffect)(() => {
+  (0, import_react30.useEffect)(() => {
     if (mainSid === void 0) return;
     return femoStreamAcquire({ background: true });
   }, [sessionId, mainSid]);
-  (0, import_react29.useEffect)(() => {
+  (0, import_react30.useEffect)(() => {
     if (mainSid === void 0) return;
     return subscribeControlEvents((msg) => {
       if (msg.type !== "projection_state") return;
@@ -20631,13 +20730,13 @@ function writeDraft(sid, text) {
 }
 function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
   const sessionId = useSession((s) => s.sessionId);
-  const [text, setText] = (0, import_react30.useState)("");
-  const [busy, setBusy] = (0, import_react30.useState)(false);
-  const [error, setError] = (0, import_react30.useState)(null);
-  const composingRef = (0, import_react30.useRef)(false);
-  const inputRef = (0, import_react30.useRef)(null);
-  const errorSeqRef = (0, import_react30.useRef)(0);
-  (0, import_react30.useEffect)(() => {
+  const [text, setText] = (0, import_react31.useState)("");
+  const [busy, setBusy] = (0, import_react31.useState)(false);
+  const [error, setError] = (0, import_react31.useState)(null);
+  const composingRef = (0, import_react31.useRef)(false);
+  const inputRef = (0, import_react31.useRef)(null);
+  const errorSeqRef = (0, import_react31.useRef)(0);
+  (0, import_react31.useEffect)(() => {
     if (sessionId === void 0) return;
     setText(readDrafts()[sessionId] ?? "");
   }, [sessionId]);
@@ -20651,7 +20750,7 @@ function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
     return typeof pid === "string" && pid.length > 0 ? pid : void 0;
   });
   const mainListed = useSessions((state) => typeof mainSid === "string" && Array.isArray(state?.ids) && state.ids.includes(mainSid));
-  const mainFace = (0, import_react30.useMemo)(
+  const mainFace = (0, import_react31.useMemo)(
     () => mainSid === void 0 || !mainListed ? void 0 : getSessionFace?.(mainSid),
     [mainSid, mainListed, getSessionFace]
   );
@@ -20659,15 +20758,15 @@ function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
   const mainRunning = mainSnapshot?.running === true;
   const { run, winInfo } = useFemoRunState(sessionId, mainSid);
   const buttonState = composerButtonState({ winKind: winInfo.winKind, actor: winInfo.actor, run, mainRunning });
-  const [varsOpen, setVarsOpen] = (0, import_react30.useState)(false);
-  const [varValues, setVarValues] = (0, import_react30.useState)({});
-  const varsPanelRef = (0, import_react30.useRef)(null);
+  const [varsOpen, setVarsOpen] = (0, import_react31.useState)(false);
+  const [varValues, setVarValues] = (0, import_react31.useState)({});
+  const varsPanelRef = (0, import_react31.useRef)(null);
   const outVarsKey = run.outVars.join("\0");
-  (0, import_react30.useEffect)(() => {
+  (0, import_react31.useEffect)(() => {
     setVarsOpen(false);
     setVarValues({});
   }, [outVarsKey]);
-  (0, import_react30.useEffect)(() => {
+  (0, import_react31.useEffect)(() => {
     if (!varsOpen) return;
     const onPointerDown = (e) => {
       if (e.target instanceof Node && varsPanelRef.current?.contains(e.target) === true) return;
@@ -20738,7 +20837,7 @@ function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
       }
     })();
   };
-  (0, import_react30.useEffect)(() => {
+  (0, import_react31.useEffect)(() => {
     if (error === null) return;
     const timer = setTimeout(() => {
       setError(null);
@@ -20747,7 +20846,7 @@ function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
       clearTimeout(timer);
     };
   }, [error]);
-  (0, import_react30.useEffect)(() => {
+  (0, import_react31.useEffect)(() => {
     if (busy) return;
     inputRef.current?.focus({ preventScroll: true });
   }, [sessionId]);
@@ -20898,23 +20997,23 @@ function ProjectionComposer({ useSession, useSessions, getSessionFace }) {
 }
 
 // client/client-ui/hub-window.tsx
-var import_react33 = require("react");
+var import_react34 = require("react");
 var import_dsh_client_ui_primitives6 = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // client/femo-reasoning-row.tsx
-var import_react31 = require("react");
+var import_react32 = require("react");
 var import_dsh_client_ui_primitives4 = require("@deepseek-ai/dsh-client-ui-primitives");
 var import_jsx_runtime30 = require("react/jsx-runtime");
 function useThrottledVisualUpdate(update, intervalFrames = 3) {
-  const updateRef = (0, import_react31.useRef)(update);
+  const updateRef = (0, import_react32.useRef)(update);
   updateRef.current = update;
-  const pendingFrameRef = (0, import_react31.useRef)(null);
-  (0, import_react31.useLayoutEffect)(() => () => {
+  const pendingFrameRef = (0, import_react32.useRef)(null);
+  (0, import_react32.useLayoutEffect)(() => () => {
     if (pendingFrameRef.current === null) return;
     cancelAnimationFrame(pendingFrameRef.current);
     pendingFrameRef.current = null;
   }, []);
-  return (0, import_react31.useCallback)(() => {
+  return (0, import_react32.useCallback)(() => {
     if (pendingFrameRef.current !== null) return;
     let remainingFrames = intervalFrames;
     const advance = () => {
@@ -20939,15 +21038,15 @@ function latestLine(text) {
   return newline === -1 ? visible : visible.slice(newline + 1);
 }
 function FemoReasoningRow({ text, running, runningLabel }) {
-  const [expanded, setExpanded] = (0, import_react31.useState)(false);
-  const summaryRef = (0, import_react31.useRef)(null);
+  const [expanded, setExpanded] = (0, import_react32.useState)(false);
+  const summaryRef = (0, import_react32.useRef)(null);
   const summary = running ? latestLine(text) : firstLine(text);
   const scheduleSummaryScroll = useThrottledVisualUpdate(() => {
     const element = summaryRef.current;
     if (element === null) return;
     element.scrollLeft = running ? element.scrollWidth - element.clientWidth : 0;
   });
-  (0, import_react31.useEffect)(() => {
+  (0, import_react32.useEffect)(() => {
     scheduleSummaryScroll();
   }, [running, scheduleSummaryScroll, summary]);
   return /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("div", { className: "femo-rr-root", "data-variant": "think", "data-state": running ? "running" : "ok", children: [
@@ -20978,7 +21077,7 @@ function FemoReasoningRow({ text, running, runningLabel }) {
 }
 
 // client/femo-tool-row.tsx
-var import_react32 = require("react");
+var import_react33 = require("react");
 var import_dsh_client_ui_primitives5 = require("@deepseek-ai/dsh-client-ui-primitives");
 var import_jsx_runtime31 = require("react/jsx-runtime");
 var TOOL_VARIANTS = {
@@ -21101,16 +21200,16 @@ var VARIANT_ICONS = {
   others: /* @__PURE__ */ (0, import_jsx_runtime31.jsx)(import_dsh_client_ui_primitives5.IconSparkle16, { size: 14 })
 };
 function FemoToolRow({ name, argsRaw, output, error }) {
-  const [expanded, setExpanded] = (0, import_react32.useState)(false);
+  const [expanded, setExpanded] = (0, import_react33.useState)(false);
   ensureToolStyles();
   const variant = TOOL_VARIANTS[name] ?? "others";
   const done = output !== void 0;
   const state = !done ? "running" : error ? "error" : "ok";
   const title = VARIANT_TITLE[variant] ?? "\u5DE5\u5177\u8C03\u7528";
-  const summary = (0, import_react32.useMemo)(() => argsRaw === "" ? name : deriveSummary(variant, argsRaw), [variant, argsRaw, name]);
+  const summary = (0, import_react33.useMemo)(() => argsRaw === "" ? name : deriveSummary(variant, argsRaw), [variant, argsRaw, name]);
   const expandable = argsRaw !== "" || done && (output ?? "") !== "";
   const open = expanded && expandable;
-  const bodyText = (0, import_react32.useMemo)(
+  const bodyText = (0, import_react33.useMemo)(
     () => open && argsRaw !== "" ? formatToolBody(variant, argsRaw) : null,
     [open, variant, argsRaw]
   );
@@ -21203,11 +21302,11 @@ var femoHubAnchorDefinition = {
   }
 };
 function useHubFeed(sessionId) {
-  const [rows, setRows] = (0, import_react33.useState)([]);
-  const [error, setError] = (0, import_react33.useState)(false);
-  const [live, setLive] = (0, import_react33.useState)(false);
-  const [job, setJob] = (0, import_react33.useState)(null);
-  (0, import_react33.useEffect)(() => {
+  const [rows, setRows] = (0, import_react34.useState)([]);
+  const [error, setError] = (0, import_react34.useState)(false);
+  const [live, setLive] = (0, import_react34.useState)(false);
+  const [job, setJob] = (0, import_react34.useState)(null);
+  (0, import_react34.useEffect)(() => {
     if (sessionId === void 0 || !sessionId.startsWith("femo-proj-")) return;
     const win = sessionId.slice(sessionId.lastIndexOf("-") + 1);
     let stopped = false;
@@ -21367,7 +21466,7 @@ function HubDraftRow({ draft }) {
   return /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("div", { className: "femo-hub-say", children: /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(import_dsh_client_ui_primitives6.MarkdownText, { text, streaming: true, codeLabels: { copyLabel: "copy", copiedLabel: "copied" } }) });
 }
 function HubContextInjectionRow({ text, producerLabel }) {
-  const [open, setOpen] = (0, import_react33.useState)(false);
+  const [open, setOpen] = (0, import_react34.useState)(false);
   const summary = firstLineOf(text);
   return /* @__PURE__ */ (0, import_jsx_runtime32.jsx)("div", { className: "femo-ci-root", "data-open": open || void 0, style: { margin: "16px 0 0" }, children: /* @__PURE__ */ (0, import_jsx_runtime32.jsx)(
     import_dsh_client_ui_primitives7.DisclosureRow,
@@ -21509,7 +21608,7 @@ function FemoHubAnchorView({ useSession }) {
   const view = useView(sessionId);
   const { rows, error, live, job } = useHubFeed(sessionId);
   ensureHubStyles();
-  (0, import_react33.useEffect)(() => {
+  (0, import_react34.useEffect)(() => {
     console.log(`[femo-hub] anchor view mounted sid=${sessionId ?? "none"}`);
     void fetch("/femo-plugin/client-probe", {
       method: "POST",

@@ -8,10 +8,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconChevronDown } from './primitives-compat'
 import { FaClapperboard, FaEye, FaPodcast, FaRobot, FaUserSecret } from '../fa-icons'
 // 官方下箭头（dsh 子代理计数下拉同款）：视角按钮右侧的展开指示。
+import { useAnchoredMenu } from './anchored-menu'
 import { CatalogDropdown } from './catalog-dropdown'
 import { type FemoChatData } from './chat-node'
 import { getView, setView, useView } from './view-state'
@@ -61,7 +63,10 @@ export interface FemoViewInjected {
 export function FemoViewButton({ useSession, useSessions, openSession, warmCatalog, listProjectionWindows }: PropsRuntime<'conversation.session.header.actions'> & FemoViewInjected) {
   const sessionId = useSession(snapshot => snapshot.sessionId)
   const view = useView(sessionId)
-  const [open, setOpen] = useState(false)
+  // 菜单锚定件（2026-12-13）：菜单经 portal 挂到 body、按按钮矩形 fixed 定位——
+  // 原先 position:absolute 的菜单被会话头部的横向滚动容器整块裁掉（点了按钮
+  // 看不见菜单，容器里还多出一条横向滚动条）。
+  const anchored = useAnchoredMenu(160)
   // 投影窗 id 缓存：{ god?, stage?, actors: {name: id} }（host 侧幂等创建）。
   const [proj, setProj] = useState<{ god?: string; stage?: string; actors: Record<string, string> }>({ actors: {} })
   // 可见提示（按钮下方浮条）：切窗失败/宿主未装载时给一句人话，8s 自愈。
@@ -214,13 +219,13 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
   // scriptActors 更新后，下方投影窗列表 effect（deps 含 scriptActors.length）
   // 自动重拉，菜单项与跳转目标同步。）
   useEffect(() => {
-    if (!open || !viewEligible || mainSid === undefined) return
+    if (!anchored.open || !viewEligible || mainSid === undefined) return
     refreshActors(mainSid)
     warmCatalog?.(mainSid)
     // 开菜单即重拉投影窗清单：重启后曾失败/过期（503）的缓存在这里自愈——
     // 用户「回到主窗口再点视角」就应该能切了，不必刷新整页。
     void refreshWindows(mainSid)
-  }, [open, viewEligible, mainSid, refreshActors, warmCatalog, refreshWindows])
+  }, [anchored.open, viewEligible, mainSid, refreshActors, warmCatalog, refreshWindows])
 
   // 投影窗 id 列表（host 幂等创建；视角菜单跳转目标）。
   // 挂载即拉（投影窗身份进本页时也拉——等于顺手唤醒宿主侧未装载的窗）；
@@ -240,7 +245,7 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
   // 【2026-09-11 修复】缓存未命中不再等同于「没有窗」：先重拉一次清单再裁决
   // （宿主重启后清单曾 503），仍没有才降级 + 给可见提示（见 refreshWindows 注释）。
   const pickView = (id: string): void => {
-    setOpen(false)
+    anchored.close()
     const windowsOf = (w: { god?: string; stage?: string; actors: Record<string, string> }): string | undefined =>
       id === 'god' ? w.god : id === 'stage' ? w.stage : w.actors[id]
     void (async (): Promise<void> => {
@@ -280,22 +285,8 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
   // 【2026-09-20 旧直播链退役】视角 CSS 过滤拆除：它按镜像时代的 turn→scope
   // 映射隐藏主会话原生行——镜像写入已断电（新戏无原生角色行）、投影窗内容
   // 已由 hub 供给。视角菜单保留（切窗/开角色窗）；旧戏主窗口此后全量显示。
-  // 点外部收起：菜单打开期间监听 document 的 pointerdown，点容器外任意空白处
-  // 自动收起（与 lineage-fork 官方子代理目录同款交互：pointerdown 即响应，
-  // 鼠标/触摸通用）。点击容器内不经此路径：按钮=toggle 关闭、菜单项=pickView
-  // 关闭，行为不变。注意：必须在 mainSid 早退 return 之前注册（hooks 不能
-  // 条件执行）。
-  const rootRef = useRef<HTMLDivElement | null>(null)
-  useEffect(() => {
-    if (!open) return
-    const closeOutside = (event: PointerEvent): void => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener('pointerdown', closeOutside)
-    return () => { document.removeEventListener('pointerdown', closeOutside) }
-  }, [open])
+  // 点外部收起 / Esc 收起由 anchored-menu 锚定件统一管（菜单挂在 body 上，
+  // 触发区与菜单体都算「里面」）。hooks 全部在 mainSid 早退 return 之前调用。
 
   // femo-proj 母名颜色（2026-08-23 需求1）：投影窗的母 session 名由骨架直接渲染
   // （非末段非 subagent 的段不经过任何插件槽位），官方样式是 .crumb 的三级灰
@@ -408,23 +399,26 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
     : activeViewId === 'stage' ? 'FEMO内视角'
     : activeViewId === 'offstage' ? 'FEMO外 · 主模型'
     : activeViewId ?? '上帝视角'
-  const menu = open
-    ? (
-        <div style={{
-          position: 'absolute',
-          top: '100%',
-          left: '0',
-          minWidth: '160px',
-          maxHeight: '300px',
-          overflowY: 'auto',
-          background: 'var(--dsw-alias-bg-layer-1, #fff)',
-          border: '1px solid var(--dsw-alias-border-l2, #ddd)',
-          borderRadius: '8px',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
-          padding: '4px',
-          zIndex: 100,
-          fontSize: '13px',
-        }}>
+  const menu = anchored.open && anchored.anchor !== undefined
+    ? createPortal(
+        <div
+          ref={anchored.menuRef}
+          role="menu"
+          style={{
+            position: 'fixed',
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
+            minWidth: '160px',
+            maxHeight: '300px',
+            overflowY: 'auto',
+            background: 'var(--dsw-alias-bg-layer-1, #fff)',
+            border: '1px solid var(--dsw-alias-border-l2, #ddd)',
+            borderRadius: '8px',
+            boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
+            padding: '4px',
+            zIndex: 1200,
+            fontSize: '13px',
+          }}>
           {[
             { id: 'offstage', label: 'FEMO外 · 主模型', Icon: FaRobot },
             { id: 'god', label: '上帝视角', Icon: FaPodcast },
@@ -457,20 +451,21 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
               <span>{item.label}</span>
             </button>
           ))}
-        </div>
+        </div>,
+        document.body,
       )
     : null
   return (
-    <div ref={rootRef} style={{ position: 'relative' }}>
+    <div ref={anchored.triggerRef}>
       <button
         type="button"
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={anchored.open}
         title={activeViewId === 'god' ? '上帝视角：显示全部消息'
           : activeViewId === 'stage' ? 'FEMO内视角：脚本内全部内容（不含FEMO外对话）'
           : activeViewId === 'offstage' ? 'FEMO外 · 主模型'
           : `角色视角：仅显示 ${activeViewId} 可见的消息`}
-        onClick={() => { setOpen(value => !value) }}
+        onClick={() => { anchored.toggle() }}
         style={{
           display: 'inline-flex',
           alignItems: 'center',
@@ -486,19 +481,18 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
       >
         <FaEye size={12} />
         <span>{label}</span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', transform: open ? 'rotate(180deg)' : undefined, transition: 'transform 150ms ease' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', transform: anchored.open ? 'rotate(180deg)' : undefined, transition: 'transform 150ms ease' }}>
           <IconChevronDown />
         </span>
       </button>
       {menu}
       {/* 切窗失败说明条（按钮下方，8s 自愈）：「点了没反应」的可见化。 */}
-      {hint !== null && (
+      {hint !== null && anchored.anchor !== undefined && createPortal(
         <div
           style={{
-            position: 'absolute',
-            top: '100%',
-            left: 0,
-            marginTop: 4,
+            position: 'fixed',
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
             maxWidth: 260,
             padding: '6px 8px',
             borderRadius: 8,
@@ -509,11 +503,12 @@ export function FemoViewButton({ useSession, useSessions, openSession, warmCatal
             lineHeight: 1.5,
             color: 'var(--dsw-alias-label-primary, #222)',
             whiteSpace: 'normal',
-            zIndex: 101,
+            zIndex: 1201,
           }}
         >
           ⚠ {hint.text}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )

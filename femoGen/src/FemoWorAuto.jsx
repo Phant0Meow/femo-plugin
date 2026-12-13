@@ -355,6 +355,39 @@ const mainCheckpointLabel = (checkpoint) => {
   return typeof first === 'string' && first.length > 0 ? first : null;
 };
 
+/**
+ * 焦点是否落在「人在打字」的地方（输入框 / 选择器 / 任何 contenteditable 宿主）。
+ *
+ * 为什么必须有它（2026-12-13 用户报障）：dsh 0.2.x 的聊天输入框是 Lexical 的
+ * contenteditable `<div>`（app.asar 里 ComposerContentEditable 的写法：tagName=DIV、
+ * role="textbox"、data-composer-input），不再是 textarea。旧判据只比
+ * `tagName !== 'INPUT' && tagName !== 'TEXTAREA'`，遇到它一律当成「不在输入」，
+ * 于是画布的空格平移把聊天输入框里的空格 preventDefault 吃掉了——用户一个空格
+ * 都打不出来。宿主往 contenteditable 迁移是趋势，所以判据按「这里能不能打字」
+ * 写，不按标签名单写，才不会被子控件形态再咬一次。
+ */
+function isEditableTarget(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.isContentEditable) return true;
+  return target.closest(
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"]',
+  ) !== null;
+}
+
+/**
+ * 画布此刻是不是可见的当前视图。
+ *
+ * dsh 侧编辑器页是 body 级常驻隐藏容器（tab 切走也不卸载，见
+ * hostAdapter/dshAdapter/client/client-ui/editor-page.tsx 头注），所以
+ * 「组件还挂着」不等于「画布在用户眼前」。隐藏的画布不许吃全局按键：否则用户在
+ * 聊天页按空格/退格，会被一张看不见的画布抢走。visibility 会沿祖先继承，
+ * 量本元素的计算值即可覆盖「包在隐藏容器里」的形态。
+ */
+function isCanvasVisible(el) {
+  if (el === null || el === undefined || !el.isConnected) return false;
+  return getComputedStyle(el).visibility !== 'hidden';
+}
+
 const FEMOEditor = forwardRef(function FEMOEditor({ plugin = false, onRun, onPause, initialScript, initialCheckpoint, initialRunning = false, sessionStateLoaded = false, onExport, onImport, onListFemoFiles, onPickFemoFile, onForgetFemoFile, savedPath, onBackToShell, onRestoreError, onPersistScript, getRecordScript, sessionId = '', enginePending = false, onEngineRetry, initialJobId, jobIds, initialWaitingHuman, initialLastError } = {}, ref) {
 // 插件模式：由 femo-plugin 注入（plugin=true）——运行/暂停走插件回调，
 // SSE 连插件广播路由；独立模式保留原后端调用（getBackendBaseUrl）。
@@ -1506,16 +1539,18 @@ const parOutNodeMap = useMemo(() => {
   }, [plugin, initialCheckpoint, nodes]);
 
   // Space key for panning
+  // 【2026-12-13 判据补课】空格是画布平移手势，但这条监听挂在 window 上、
+  // 无条件生效；原来只排除 INPUT/TEXTAREA，而 dsh 0.2.x 的聊天输入框已是
+  // contenteditable → 空格被 preventDefault 吃掉，聊天框里打不出空格（用户报障）。
+  // 两道闸：①焦点在任何可编辑输入区 → 不接管；②画布不可见（编辑器页常驻隐藏）
+  // → 不接管。判据出处见 isEditableTarget / isCanvasVisible 头注。
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (
-        e.code === 'Space' &&
-        e.target.tagName !== 'INPUT' &&
-        e.target.tagName !== 'TEXTAREA'
-      ) {
-        e.preventDefault();
-        setSpaceHeld(true);
-      }
+      if (e.code !== 'Space' || e.isComposing) return;
+      if (isEditableTarget(e.target)) return;
+      if (!isCanvasVisible(cvRef.current)) return;
+      e.preventDefault();
+      setSpaceHeld(true);
     };
     const handleKeyUp = (e) => {
       if (e.code === 'Space') setSpaceHeld(false);
@@ -1584,27 +1619,28 @@ const parOutNodeMap = useMemo(() => {
   }, []);
 
   // Delete key handler
+  // 同一类判据补课（2026-12-13）：原来只排除 INPUT/TEXTAREA，聊天框改成
+  // contenteditable 后，在聊天框里按退格会删掉画布上选中的节点（画布还常驻挂着）；
+  // 画布不可见时同样不该动手。判据见 isEditableTarget / isCanvasVisible。
   useEffect(() => {
     const h = (e) => {
-      if (
-        (e.key === 'Delete' || e.key === 'Backspace') &&
-        sel &&
-        e.target.tagName !== 'INPUT' &&
-        e.target.tagName !== 'TEXTAREA'
-      ) {
-          if (sel.type === 'node') {
-            const node = nm.get(sel.id);
-            if (node?.type === 'special') {
-              const isMandatory = node.specialType === 'START' || node.specialType === 'IN';
-              const sameTypeNodes = nodes.filter(n => n.type === 'special' && n.specialType === node.specialType);
-              const isOnlyExit = (node.specialType === 'END' || node.specialType === 'OUT') && sameTypeNodes.length <= 1;
-              if (isMandatory || isOnlyExit) return;
-            }
-            deleteNode(sel.id);
-          } else {
-            setEdges((p) => p.filter((e) => e.id !== sel.id));
-            setSel(null);
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      if (isEditableTarget(e.target)) return;
+      if (!isCanvasVisible(cvRef.current)) return;
+      if (sel) {
+        if (sel.type === 'node') {
+          const node = nm.get(sel.id);
+          if (node?.type === 'special') {
+            const isMandatory = node.specialType === 'START' || node.specialType === 'IN';
+            const sameTypeNodes = nodes.filter(n => n.type === 'special' && n.specialType === node.specialType);
+            const isOnlyExit = (node.specialType === 'END' || node.specialType === 'OUT') && sameTypeNodes.length <= 1;
+            if (isMandatory || isOnlyExit) return;
           }
+          deleteNode(sel.id);
+        } else {
+          setEdges((p) => p.filter((e) => e.id !== sel.id));
+          setSel(null);
+        }
       }
     };
     window.addEventListener('keydown', h);

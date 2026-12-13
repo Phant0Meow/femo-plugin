@@ -15,8 +15,10 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { FaCircleCheck, FaMasksTheater } from '../fa-icons'
+import { useAnchoredMenu } from './anchored-menu'
 import { IconChevronDown } from './primitives-compat'
 
 /** 提名账条目（hub cast-preferences 的当选视图 bindings：soul → {sid, host}）。 */
@@ -41,13 +43,15 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
     return summary?.parentId === undefined ? sessionId : undefined
   })
 
-  const [open, setOpen] = useState(false)
+  // 菜单锚定件（2026-12-13）：菜单经 portal 挂到 body、按按钮矩形 fixed 定位——
+  // 原先 position:absolute 的菜单被会话头部的横向滚动容器整块裁掉（点了按钮
+  // 看不见菜单，容器里还多出一条横向滚动条）。
+  const anchored = useAnchoredMenu(200)
   const [data, setData] = useState<CastData>({ bindings: {}, souls: [] })
   const [busy, setBusy] = useState(false)
   // 可见提示（按钮下方浮条）：端点 409/404 的人话原话，8s 自愈。
   const [hint, setHint] = useState<{ text: string; seq: number } | null>(null)
   const hintSeq = useRef(0)
-  const rootRef = useRef<HTMLDivElement | null>(null)
 
   const showHint = useCallback((text: string): void => {
     hintSeq.current += 1
@@ -69,17 +73,8 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
     void reload().catch(() => undefined)
   }, [mainSid, reload])
 
-  // 点外部收起（与视角菜单同款：pointerdown 即响应，鼠标/触摸通用）。
-  useEffect(() => {
-    if (!open) return
-    const closeOutside = (event: PointerEvent): void => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener('pointerdown', closeOutside)
-    return () => { document.removeEventListener('pointerdown', closeOutside) }
-  }, [open])
+  // 点外部收起 / Esc 收起由 anchored-menu 锚定件统一管（菜单挂在 body 上，
+  // 触发区与菜单体都算「里面」）。
 
   const act = useCallback(async (action: 'bind' | 'unbind', soulId: string): Promise<void> => {
     if (busy || mainSid === undefined) return
@@ -110,23 +105,26 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
   // 声明与端点双侧——UI 先挡一道让菜单干净）。
   const souls = data.souls.filter(soul => soul.soul_id !== 'human')
 
-  const menu = open
-    ? (
-        <div style={{
-          position: 'absolute',
-          top: '100%',
-          left: '0',
-          minWidth: '200px',
-          maxHeight: '320px',
-          overflowY: 'auto',
-          background: 'var(--dsw-alias-bg-layer-1, #fff)',
-          border: '1px solid var(--dsw-alias-border-l2, #ddd)',
-          borderRadius: '8px',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
-          padding: '4px',
-          zIndex: 100,
-          fontSize: '13px',
-        }}>
+  const menu = anchored.open && anchored.anchor !== undefined
+    ? createPortal(
+        <div
+          ref={anchored.menuRef}
+          role="menu"
+          style={{
+            position: 'fixed',
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
+            minWidth: '200px',
+            maxHeight: '320px',
+            overflowY: 'auto',
+            background: 'var(--dsw-alias-bg-layer-1, #fff)',
+            border: '1px solid var(--dsw-alias-border-l2, #ddd)',
+            borderRadius: '8px',
+            boxShadow: '0 4px 16px rgba(0,0,0,0.15)',
+            padding: '4px',
+            zIndex: 1200,
+            fontSize: '13px',
+          }}>
           <div style={{ padding: '5px 10px 3px', fontSize: 11, color: 'var(--dsw-alias-label-tertiary, #999)', whiteSpace: 'nowrap' }}>
             提名后本会话出演该角色（不拉子代理）；同角多票时最后一次指派算数
           </div>
@@ -167,19 +165,20 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
               </button>
             )
           })}
-        </div>
+        </div>,
+        document.body,
       )
     : null
 
   return (
-    <div ref={rootRef} style={{ position: 'relative' }}>
+    <div ref={anchored.triggerRef}>
       <button
         type="button"
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={anchored.open}
         title={currentSoul !== undefined ? `本会话出演：${currentSoul}（点击管理绑定）` : '绑定角色：让本会话亲自出演某个角色'}
         onClick={() => {
-          setOpen(value => !value)
+          anchored.toggle()
           void reload().catch(() => showHint('绑定表拉取失败'))
         }}
         style={{
@@ -199,19 +198,18 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
       >
         <FaMasksTheater size={12} />
         {currentSoul !== undefined && <span>{currentSoul}</span>}
-        <span style={{ display: 'inline-flex', alignItems: 'center', transform: open ? 'rotate(180deg)' : undefined, transition: 'transform 150ms ease' }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', transform: anchored.open ? 'rotate(180deg)' : undefined, transition: 'transform 150ms ease' }}>
           <IconChevronDown />
         </span>
       </button>
       {menu}
       {/* 操作被拒/拉取失败的说明条（按钮下方，8s 自愈）：与视角菜单 hint 同款。 */}
-      {hint !== null && (
+      {hint !== null && anchored.anchor !== undefined && createPortal(
         <div
           style={{
-            position: 'absolute',
-            top: '100%',
-            left: 0,
-            marginTop: 4,
+            position: 'fixed',
+            top: anchored.anchor.top,
+            left: anchored.anchor.left,
             maxWidth: 260,
             padding: '6px 8px',
             borderRadius: 8,
@@ -221,11 +219,12 @@ export function FemoCastButton({ useSession, useSessions }: PropsRuntime<'conver
             fontSize: 11.5,
             color: 'var(--dsw-alias-label-primary, #222)',
             whiteSpace: 'normal',
-            zIndex: 100,
+            zIndex: 1201,
           }}
         >
           {hint.text}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )
